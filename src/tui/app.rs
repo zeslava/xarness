@@ -1644,6 +1644,14 @@ impl App {
             }
             AgentEvent::RequestStarted(stats) => self.record_request("request_started", *stats),
             AgentEvent::Diagnostic(meta) => self.record_diagnostic(meta),
+            AgentEvent::ReasoningPruned { estimated_tokens } => {
+                self.record_diagnostic(serde_json::json!({
+                    "event": "reasoning_pruned", "estimated_tokens": estimated_tokens
+                }));
+                self.push_log(Entry::Info(format!(
+                    "Context: released about {estimated_tokens} tokens of earlier reasoning; latest reasoning and all messages/tool results kept."
+                )));
+            }
             AgentEvent::ContextFull {
                 prompt,
                 reserve,
@@ -2055,6 +2063,27 @@ mod path_tests {
         let initial = std::fs::read_to_string(&path).unwrap();
         assert!(!initial.contains("diagnostic-marker"));
         assert!(!initial.contains("stale-background-marker"));
+        app.on_agent_event(
+            app.run_id + 1,
+            AgentEvent::ReasoningPruned {
+                estimated_tokens: 50_000,
+            },
+        );
+        assert!(!app.log.prepare(120).text.to_string().contains("released"));
+        app.on_agent_event(
+            app.run_id,
+            AgentEvent::ReasoningPruned {
+                estimated_tokens: 50_000,
+            },
+        );
+        assert!(
+            app.log
+                .prepare(120)
+                .text
+                .to_string()
+                .contains("released about 50000")
+        );
+        assert!(!app.context_blocked);
         app.on_agent_event(app.run_id, AgentEvent::RequestStarted(Box::new(stats)));
         app.on_agent_event(
             app.run_id,
@@ -2072,6 +2101,7 @@ mod path_tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("diagnostic-marker"));
         assert!(raw.contains("context_full"));
+        assert!(raw.contains("reasoning_pruned"));
         let (_, history, _) = Session::open(path.clone()).unwrap();
         assert!(matches!(&history[..], [Message::User(t)] if t == "approved task"));
         app.on_agent_event(

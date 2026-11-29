@@ -56,6 +56,10 @@ pub enum AgentEvent {
         reserve: u32,
         window: u32,
     },
+    /// Ephemeral reasoning was released under context pressure; messages and tool results stay.
+    ReasoningPruned {
+        estimated_tokens: u32,
+    },
     /// A request finished, with its tool calls run.
     Metrics(Box<metrics::Request>),
     /// A tool call waits for the user's answer.
@@ -267,7 +271,7 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
             r.sub.as_deref(),
         );
         // Subagents at their step limit and repeatedly declined plan turns report what they
-        // found. Context pressure never changes history or forces a fabricated final answer.
+        // found. Context pressure never drops committed history or forces a fabricated answer.
         let planned = declined >= MAX_PLAN_DECLINES;
         let wrap_up = planned || r.sub.is_some() && steps >= MAX_SUBAGENT_STEPS;
         let mut tools = r
@@ -348,6 +352,15 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
         if let Some(window) = context_window
             && prompt.saturating_add(reserve) > window
         {
+            // Keep the prefix stable while it fits. Before stopping, reclaim only ephemeral
+            // reasoning from earlier steps; keep the latest step's reasoning for continuity.
+            let reclaimed = prune_reasoning(&mut r.history);
+            if reclaimed > 0 {
+                sink(AgentEvent::ReasoningPruned {
+                    estimated_tokens: (reclaimed as f64 * scale).ceil() as u32,
+                });
+                continue 'turn;
+            }
             stats.outcome = "context_full".into();
             sink(AgentEvent::Metrics(Box::new(stats)));
             sink(AgentEvent::ContextFull {
@@ -983,6 +996,12 @@ fn sub_sink(parent: &Sink, def: &Subagent, label: String, task: String) -> Sink 
             }
             parent(AgentEvent::Diagnostic(meta))
         }
+        AgentEvent::ReasoningPruned { estimated_tokens } => {
+            parent(AgentEvent::Diagnostic(serde_json::json!({
+                "event": "reasoning_pruned", "estimated_tokens": estimated_tokens,
+                "agent": label, "model": model
+            })))
+        }
         AgentEvent::Retrying { reason, delay } => parent(AgentEvent::Retrying {
             reason: format!("{label}: {reason}"),
             delay,
@@ -1279,6 +1298,30 @@ fn request_history(history: &[Message]) -> Vec<Message> {
             m
         })
         .collect()
+}
+
+/// Release earlier steps' ephemeral reasoning once the next request no longer fits. Mutating
+/// the run prevents discarded blocks from reappearing in later requests. Persisted messages,
+/// tool arguments/results and the latest reasoning block remain intact.
+fn prune_reasoning(history: &mut [Message]) -> usize {
+    let turn = last_user(history);
+    let Some(last) = history
+        .iter()
+        .rposition(|m| matches!(m, Message::Assistant { .. }))
+        .filter(|&i| i > turn)
+    else {
+        return 0;
+    };
+    let mut reclaimed = 0;
+    for message in &mut history[turn + 1..last] {
+        if let Message::Assistant { reasoning, .. } = message
+            && !reasoning.is_empty()
+        {
+            reclaimed += (estimate_tokens(reasoning) - estimate_tokens("")).max(1);
+            reasoning.clear();
+        }
+    }
+    reclaimed
 }
 
 fn window_source(r: &Run, window: Option<u32>) -> &'static str {
@@ -1601,6 +1644,98 @@ mod tests {
             original
         );
         assert_eq!(serde_json::to_value(&run.history).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn context_pressure_releases_earlier_reasoning_without_losing_messages() {
+        for tool_result_fills_window in [false, true] {
+            let provider = Arc::new(RecordingProvider::default());
+            let mut run = test_run(provider.clone(), 40_000);
+            run.history.extend([
+                Message::Assistant {
+                    content: "load the instructions".into(),
+                    reasoning: "x".repeat(150_000),
+                    tool_calls: vec![ToolCall {
+                        id: "skill".into(),
+                        name: SKILL_TOOL.into(),
+                        arguments: r#"{"name":"review"}"#.into(),
+                    }],
+                },
+                Message::Tool {
+                    call_id: "skill".into(),
+                    content: "follow these skill instructions".repeat(100),
+                },
+                Message::Assistant {
+                    content: "inspect the implementation".into(),
+                    reasoning: "keep this plan".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "read".into(),
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"src/agent.rs"}"#.into(),
+                    }],
+                },
+                Message::Tool {
+                    call_id: "read".into(),
+                    content: "important file contents".repeat(if tool_result_fills_window {
+                        7_000
+                    } else {
+                        100
+                    }),
+                },
+            ]);
+            let original = serde_json::to_value(&run.history).unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let captured = events.clone();
+            let sink: Sink = Arc::new(move |e| captured.lock().unwrap().push(e));
+            let outcome = drive(&mut run, &sink).await;
+            let requests = provider.requests.lock().unwrap();
+            let events = events.lock().unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(
+                        e,
+                        AgentEvent::ReasoningPruned {
+                            estimated_tokens: 50_000
+                        }
+                    ))
+                    .count(),
+                1
+            );
+            assert!(
+                matches!(&run.history[1], Message::Assistant { reasoning, .. } if reasoning.is_empty())
+            );
+            assert!(
+                matches!(&run.history[3], Message::Assistant { reasoning, .. } if reasoning == "keep this plan")
+            );
+            if tool_result_fills_window {
+                // Reasoning cleanup cannot discard a file or loaded skill to avoid a pause.
+                assert!(outcome.err().unwrap().to_string().contains("/compact"));
+                assert!(requests.is_empty());
+                assert_eq!(serde_json::to_value(&run.history).unwrap(), original);
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, AgentEvent::ContextFull { .. }))
+                );
+            } else {
+                assert_eq!(outcome.unwrap().text, "summary");
+                assert_eq!(requests.len(), 1);
+                let sent = &requests[0].messages[1..];
+                assert_eq!(serde_json::to_value(sent).unwrap(), original);
+                assert!(
+                    matches!(&sent[1], Message::Assistant { reasoning, .. } if reasoning.is_empty())
+                );
+                assert!(
+                    matches!(&sent[3], Message::Assistant { reasoning, .. } if reasoning == "keep this plan")
+                );
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e, AgentEvent::ContextFull { .. }))
+                );
+            }
+        }
     }
 
     #[tokio::test]
