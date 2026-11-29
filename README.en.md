@@ -118,31 +118,64 @@ Set `XARNESS_API_KEY` in your environment before starting the application. You c
 | `base_url` | API prefix. xarness appends `/chat/completions`, so do not include the full endpoint path. |
 | `models` | Explicit list of available models; it is not fetched automatically from the server. |
 | `id` / `name` | Model identifier sent to the API / optional display name. |
-| `context_window` | Context size in tokens, used to fit history into the window. Set it to the server's actual context size. |
+| `context_window` | Actual context window in tokens. Requests pause without discarding history when they no longer fit. |
 | `max_tokens` | Response token limit sent to the server. If omitted, the field is not sent. |
 | `temperature` | Optional response randomness setting. |
-| `auto_compact` | Fraction of the context window at which history is compacted after a turn; disabled if omitted. Can be set globally or per model, where it takes precedence. |
+| `auto_compact` | Fraction of the available input budget (window minus output reserve) at which history is compacted after a turn; disabled if omitted. Can be set globally or per model, where it takes precedence. |
 
 Model identifiers can contain `/`: for example, `remote/org/model` refers to provider `remote` and model `org/model`. Switch models with `/model remote/my-model`; `/model` lists available models.
 
-If `context_window` is not set, xarness tries to fetch `n_ctx` from the llama.cpp server's `/props` endpoint before each turn. If that fails, history is sent without fitting it to a window size. For other servers, set the context size explicitly.
+If `context_window` is not set, xarness tries to fetch `n_ctx` from the llama.cpp server's `/props` endpoint before each turn. If that fails, history is sent intact and overflow is detected from the server response. For other servers, set the context size explicitly.
 
 ### Reasoning levels
 
 Set `think` on a provider or a model. A model inherits the provider's setting unless it defines its own. Use `/think` to list available levels and `/think <level>` to select one.
 
-For APIs with a `reasoning_effort` field, add `think` to the provider or model object:
+Reasoning from every step stays in memory for the current turn and is sent back between tool calls to keep the prefix stable for the KV cache. It is excluded from the next turn's history and never written to disk.
+
+For a typical setup, choose a preset and an initial level:
 
 ```json
 {
   "think": {
-    "default": "low",
-    "levels": ["low", "high"]
+    "kind": "qwen",
+    "default": "medium"
   }
 }
 ```
 
-The short form `"think": ["low", "high"]` is also accepted, without selecting a default level. For llama.cpp templates with an `enable_thinking` switch, the `"think": "qwen"` preset provides `on` and `off` levels.
+The preset defines the available levels and translates the selected level into API fields:
+
+| `kind` | Levels | Request settings |
+| --- | --- | --- |
+| `openai` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `reasoning_effort`; `off` is sent as `none`. [API](https://developers.openai.com/api/docs/guides/reasoning) |
+| `qwen` | `off`, `low`, `medium`, `high`, `xhigh` | Qwen and derivatives (including Bonsai) through llama.cpp: the `chat_template_kwargs.enable_thinking` switch, budgets, and sampling described below. |
+| `deepseek` | `off`, `low`, `high`, `max` | `thinking.type: disabled/enabled`; enabled levels also set `reasoning_effort`. [API](https://api-docs.deepseek.com/guides/thinking_mode/) |
+| `claude` | `off`, `low`, `medium`, `high`, `xhigh` | Chat Completions compatibility endpoint: `thinking.type: disabled/enabled`, with budgets of 1024 / 2048 / 4096 / 8192 tokens for enabled levels. [API](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk) |
+| `gemini` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` | Google's compatibility endpoint: `reasoning_effort`; `off` is sent as `none`. [API](https://ai.google.dev/gemini-api/docs/openai) |
+| `openrouter` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `reasoning.effort`; `off` is sent as `none`. [API](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) |
+
+A preset's list describes an API family, rather than the capabilities of every model. If your model only supports some levels, restrict the list with the optional `levels` field. It also sets their order in `/think`:
+
+```json
+{
+  "think": {
+    "kind": "deepseek",
+    "default": "high",
+    "levels": ["off", "low", "high"]
+  }
+}
+```
+
+Omit `levels` to expose every preset level. If set, `default` must be among the selected levels; omitting it uses the server's default behavior. Unknown or duplicate levels, empty lists, and unknown presets are rejected when loading the configuration.
+
+All presets use `providers.<name>.kind: "openai"` and the corresponding Chat Completions endpoint. `think.kind` only selects additional request fields; it does not add native Messages, Responses, or Gemini API support. For Claude through OpenRouter, use `kind: "openrouter"`.
+
+For `claude`, set `max_tokens` above the selected level's budget (for example, 16384 accommodates every preset level). Claude's compatibility endpoint does not return thinking and rejects `adaptive`; on some newer models the budget does not affect thinking depth and disabling thinking is unavailable. Some Gemini models also cannot disable thinking. Check your model's capabilities in the API documentation.
+
+In the `qwen` preset, `low`, `medium`, and `high` send `reasoning_effort: "medium"` with llama.cpp budgets of 512 / 1024 / 2048 tokens; `xhigh` sends `reasoning_effort: "xhigh"` without an explicit budget. Budgeted levels set `reasoning_budget_message: "Conclude your reasoning and provide the answer or tool call."`. Sampling for disabled / enabled thinking is `temperature` 0.7 / 1.0, `top_p` 0.8 / 0.95, and `presence_penalty` 1.5 / 0.0; shared values are `top_k: 20`, `min_p: 0.0`, `repeat_penalty: 1.0`. These are xarness preset settings for local llama.cpp, rather than universal parameters for every Qwen endpoint.
+
+Legacy forms remain supported: `"think": ["low", "high"]` or an object with a `levels` list and no `kind` send level names literally as `reasoning_effort`. The `kind: "reasoning_effort"` preset does the same; without `levels`, it provides `low`, `medium`, and `high`. The short form `"think": "qwen"` preserves just the `on` / `off` switch, without sampling settings or budgets. Other preset names can also be given as strings, without selecting a default level.
 
 You can also define arbitrary request fields explicitly. For example, instead of the preset, add the following `think` field to the `local` provider object:
 
@@ -225,6 +258,8 @@ With an enabled LSP configuration, the model receives two read-only tools:
 - `goto_definition`: semantic definition locations.
 
 Both take a file `path` and exactly one addressing form: `name` (one exact definition name, optionally qualified, such as `Type::method` or `Type.method`), or `line` and `column` (one-based Unicode character coordinates). Name lookup reuses `read_symbol` definitions and returns candidates for ambiguous names. For languages without tree-sitter support, use positions. Results are sorted and deduplicated, with at most 50 locations, an explicit truncation notice, enclosing definitions where available, and one line of context. Results outside the working root show locations without reading their contents; their columns are marked with the server's encoding.
+
+`read_symbol` supports `.svelte`: functions, classes, and types inside JS/TS `<script>` blocks (including module scripts), plus named `{#snippet}` blocks. Results use the original component source lines. These definitions also appear in the repository map and support LSP name addressing; comments, ordinary markup, and CSS are not parsed as script code.
 
 Servers start lazily on the first query, with one shared connection per server and tool working root. A subagent using the same root shares the connection; a different directory uses a separate workspace. Subagent tool allowlists still apply: include `find_usages` and/or `goto_definition` to allow navigation. Input paths outside the root require approval.
 
@@ -331,4 +366,10 @@ xarness --continue
 # or xarness -c
 ```
 
-Large tool results are shortened in the context, while full command output is saved in `./.xarness/tmp/`. Temporary files are cleared at startup and on `/clear`. The session and temporary directories each get their own `.gitignore`.
+History is sent intact: xarness never drops older turns or tool results to make room. Near the limit it shows the window size and output reserve. If the next request cannot fit, the turn stops and suggests `/compact` or `/clear`. `/clear` starts a new session and keeps the old log. Automatic compaction requires the `auto_compact` setting.
+
+`/compact` reads the entire history, in chunks if necessary, and appends a JSONL `checkpoint` without deleting earlier records. `/resume` loads the latest checkpoint and subsequent messages. After manual compaction, send a message to continue the task. Failed or cancelled compaction leaves history unchanged.
+
+Diagnostic `meta` records contain timestamps, version, model, request IDs, window size and its source, output reserve, estimated and actual token counts, timing, and request outcomes. Output limits, errors, and cancellations are recorded separately. Metadata never enters model history; reasoning and live subagent transcripts are not persisted.
+
+Individual tool results still have output limits. Full command output is saved in `./.xarness/tmp/`, and shortened file reads include a continuation offset. Temporary files are cleared at startup and on `/clear`. The session and temporary directories each get their own `.gitignore`.

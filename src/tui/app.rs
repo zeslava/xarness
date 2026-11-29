@@ -17,7 +17,7 @@ use super::commands::{self, Command, Completion};
 use super::log::Log;
 use crate::adapters::build_provider;
 use crate::adapters::mcp;
-use crate::agent::{self, AgentEvent, Answer, Background, BackgroundEvent, ContextCut, Run};
+use crate::agent::{self, AgentEvent, Answer, Background, BackgroundEvent, Run};
 use crate::config::{Config, ModelConfig};
 use crate::domain::message::{Access, Message};
 use crate::domain::ports::{LlmProvider, ToolSpec};
@@ -296,9 +296,10 @@ pub struct App {
     shown: Shown,
     /// `None` after a failed write, until `/clear` or `/resume` starts over.
     session: Option<Session>,
-    /// Requests of the current session, for `/stats`; not persisted.
+    /// Requests of the current session, also recorded as diagnostic metadata.
     metrics: Vec<metrics::Request>,
-    cut: ContextCut,
+    token_scale: f64,
+    context_blocked: bool,
     pub usage: Option<ContextUsage>,
     pub log: Log,
     pub input: String,
@@ -410,7 +411,8 @@ impl App {
             shown: Shown::new(),
             metrics: Vec::new(),
             session: Some(session),
-            cut: ContextCut::default(),
+            token_scale: 1.0,
+            context_blocked: false,
             usage: None,
             log: log.into(),
             input: String::new(),
@@ -464,7 +466,8 @@ impl App {
                 self.shown = shown;
                 self.metrics.clear();
                 self.session = Some(session);
-                self.cut = ContextCut::default();
+                self.token_scale = 1.0;
+                self.context_blocked = false;
                 self.usage = None;
                 self.scroll = 0;
             }
@@ -474,13 +477,13 @@ impl App {
         }
     }
 
-    /// Appends new history to the session file; `rewrite` after history was replaced.
+    /// Appends committed history, or a checkpoint after explicit/opt-in compaction.
     fn persist(&mut self, rewrite: bool) {
         let Some(session) = &mut self.session else {
             return;
         };
         let res = if rewrite {
-            session.rewrite(&self.history, &self.shown)
+            session.checkpoint(&self.history)
         } else {
             session.save(&self.history, &self.shown)
         };
@@ -1002,7 +1005,7 @@ impl App {
         self.push_log(Entry::Info(format!("job {summary}")));
         self.notices
             .push(format!("Background job exited:\n{report}"));
-        if !self.is_running() && self.active.is_some() {
+        if !self.is_running() && !self.context_blocked && self.active.is_some() {
             self.send_notices();
         }
     }
@@ -1068,7 +1071,21 @@ impl App {
                 agent: Some(label),
                 reply,
             }) if known(&label) => self.ask(name, arguments, Some(label), reply, true),
-            BackgroundEvent::Event(AgentEvent::Metrics(stats)) => self.push_metrics(stats),
+            BackgroundEvent::Event(AgentEvent::Metrics(stats))
+                if stats.agent.as_deref().is_some_and(known) =>
+            {
+                self.push_metrics(*stats)
+            }
+            BackgroundEvent::Event(AgentEvent::RequestStarted(stats))
+                if stats.agent.as_deref().is_some_and(known) =>
+            {
+                self.record_request("request_started", *stats)
+            }
+            BackgroundEvent::Event(AgentEvent::Diagnostic(meta))
+                if meta.get("agent").and_then(Value::as_str).is_some_and(known) =>
+            {
+                self.record_diagnostic(meta)
+            }
             BackgroundEvent::Event(AgentEvent::Retrying { reason, delay }) => self.notify(
                 FlashKind::Error,
                 format!("{reason} · retry in {}s", delay.as_secs()),
@@ -1081,7 +1098,7 @@ impl App {
                 self.push_log(Entry::Info(format!("agent {label} finished")));
                 self.notices
                     .push(format!("Background agent `{label}` finished:\n{report}"));
-                if !self.is_running() && self.active.is_some() {
+                if !self.is_running() && !self.context_blocked && self.active.is_some() {
                     self.send_notices();
                 }
             }
@@ -1137,7 +1154,32 @@ impl App {
         self.view = view;
     }
 
+    fn record_diagnostic(&mut self, mut meta: Value) {
+        meta["run_id"] = serde_json::json!(self.run_id);
+        meta["history_messages"] = serde_json::json!(self.history.len());
+        if meta.get("model").is_none() {
+            meta["model"] = serde_json::json!(self.model_label());
+        }
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if let Err(e) = session.record(meta) {
+            self.session = None;
+            self.push_log(Entry::Error(format!("session not saved: {e}")));
+        }
+    }
+
+    fn record_request(&mut self, event: &str, mut stats: metrics::Request) {
+        if stats.model.is_empty() {
+            stats.model = self.model_label();
+        }
+        self.record_diagnostic(serde_json::json!({
+            "event": event, "model": &stats.model, "agent": &stats.agent, "request": &stats
+        }));
+    }
+
     fn push_metrics(&mut self, mut stats: metrics::Request) {
+        self.record_request("request_finished", stats.clone());
         if stats.model.is_empty() {
             stats.model = self.model_label();
         }
@@ -1190,11 +1232,14 @@ impl App {
         self.phase = (Phase::Waiting, Instant::now());
     }
 
-    fn start_compact(&mut self, focus: Option<String>) {
+    fn start_compact(&mut self, focus: Option<String>, automatic: bool) {
         let Some(run) = self.new_run() else {
             self.log.push(Entry::Error(NO_PROVIDERS.into()));
             return;
         };
+        self.record_diagnostic(
+            serde_json::json!({ "event": "compaction_started", "automatic": automatic }),
+        );
         self.running = Some(tokio::spawn(agent::compact(
             run,
             focus,
@@ -1217,7 +1262,8 @@ impl App {
             .and_then(|a| a.model.auto_compact)
             .or(self.config.auto_compact)?;
         let usage = self.usage.as_ref()?;
-        let fill = usage.used as f32 / usage.window? as f32;
+        let reserve = self.active.as_ref()?.model.max_tokens.unwrap_or(2048);
+        let fill = usage.used as f32 / usage.window?.saturating_sub(reserve).max(1) as f32;
         (fill >= threshold).then_some(fill)
     }
 
@@ -1228,7 +1274,7 @@ impl App {
             model: active.model.clone(),
             access: self.access,
             history: self.history.clone(),
-            cut: self.cut.clone(),
+            token_scale: self.token_scale,
             tools: self.tools.clone(),
             instructions: self.instructions.clone(),
             skills: self.skill_catalog.clone(),
@@ -1268,6 +1314,7 @@ impl App {
         self.access = Access::Full;
         if let Some(h) = self.running.take() {
             h.abort();
+            self.record_diagnostic(serde_json::json!({ "event": "cancelled" }));
             // Invalidate events already queued by the aborted run.
             self.run_id += 1;
             self.push_log(Entry::Info("interrupted".into()));
@@ -1332,7 +1379,8 @@ impl App {
                 Ok((provider, model)) => {
                     self.think = default_think(&model);
                     self.active = Some(Active::new(&self.config, provider, model));
-                    self.cut = ContextCut::default();
+                    self.token_scale = 1.0;
+                    self.context_blocked = false;
                     self.usage = None;
                     self.log
                         .push(Entry::Info(format!("model: {}", self.model_label())));
@@ -1401,13 +1449,15 @@ impl App {
             }
             Command::Clear => {
                 self.interrupt();
+                self.record_diagnostic(serde_json::json!({ "event": "session_cleared" }));
                 self.stop_background();
                 self.history.clear();
                 self.shown.clear();
                 crate::tools::clear_spills(self.tools.root());
                 self.session = Some(Session::new(self.tools.root()));
                 self.metrics.clear();
-                self.cut = ContextCut::default();
+                self.token_scale = 1.0;
+                self.context_blocked = false;
                 self.usage = None;
                 self.log.clear();
             }
@@ -1466,7 +1516,7 @@ impl App {
                 } else if self.history.is_empty() {
                     self.log.push(Entry::Info("nothing to compact".into()));
                 } else {
-                    self.start_compact(focus);
+                    self.start_compact(focus, false);
                 }
             }
             Command::Help => self.log.push(Entry::Info(commands::HELP.into())),
@@ -1564,31 +1614,45 @@ impl App {
                     })
                 }
             }
-            AgentEvent::Commit { messages, cut } => {
+            AgentEvent::Commit { messages } => {
                 self.history.extend(messages);
                 self.persist(false);
-                self.cut = cut;
             }
             AgentEvent::Compacted(messages) => {
                 self.history = messages;
                 self.shown.clear();
                 self.persist(true);
-                self.cut = ContextCut::default();
+                self.context_blocked = false;
                 self.usage = None;
-                self.push_log(Entry::Info("history compacted".into()));
+                self.record_diagnostic(serde_json::json!({ "event": "compacted" }));
+                self.push_log(Entry::Info(
+                    "history compacted; send a message to continue".into(),
+                ));
             }
             AgentEvent::Usage {
                 used,
                 window,
                 cached,
+                scale,
             } => {
+                self.token_scale = scale;
                 self.usage = Some(ContextUsage {
                     used,
                     window,
                     cached,
                 })
             }
-            AgentEvent::Metrics(stats) => self.push_metrics(stats),
+            AgentEvent::RequestStarted(stats) => self.record_request("request_started", *stats),
+            AgentEvent::Diagnostic(meta) => self.record_diagnostic(meta),
+            AgentEvent::ContextFull {
+                prompt,
+                reserve,
+                window,
+            } => {
+                self.context_blocked = true;
+                self.record_diagnostic(serde_json::json!({ "event": "context_full", "prompt_tokens": prompt, "output_reserve": reserve, "context_window": window }));
+            }
+            AgentEvent::Metrics(stats) => self.push_metrics(*stats),
             AgentEvent::Approve {
                 name,
                 arguments,
@@ -1605,13 +1669,36 @@ impl App {
                 reason,
                 until: Instant::now() + delay,
             }),
-            AgentEvent::Error(e) => self.push_log(Entry::Error(e)),
+            AgentEvent::Error(e) => {
+                self.record_diagnostic(serde_json::json!({ "event": "error", "error": e }));
+                self.push_log(Entry::Error(e));
+            }
             AgentEvent::Finished => {
                 Entry::finish_tools(&mut self.log);
                 self.running = None;
                 self.access = Access::Full;
                 self.location = super::location::location(self.tools.root());
                 self.drop_transcripts(|t| !t.background);
+                if self.context_blocked {
+                    self.compacting = false;
+                    return;
+                }
+                if !self.compacting
+                    && self.auto_compact_due().is_none()
+                    && let Some(usage) = &self.usage
+                    && let Some(window) = usage.window
+                {
+                    let reserve = self
+                        .active
+                        .as_ref()
+                        .and_then(|a| a.model.max_tokens)
+                        .unwrap_or(2048);
+                    if usage.used.saturating_add(reserve) as u64 * 10 >= window as u64 * 9 {
+                        self.push_log(Entry::Info(format!(
+                            "Context: {} used + {reserve} reserved for the next answer / {window}. Use /compact or /clear before continuing.", usage.used
+                        )));
+                    }
+                }
                 // Queued messages and notices wait for the compaction's own `Finished`.
                 if !std::mem::take(&mut self.compacting)
                     && let Some(fill) = self.auto_compact_due()
@@ -1620,7 +1707,7 @@ impl App {
                         "context {:.0}% full, compacting",
                         fill * 100.0
                     )));
-                    self.start_compact(None);
+                    self.start_compact(None, true);
                 } else if !self.queued.is_empty() {
                     let next = self.queued.drain(..).collect::<Vec<_>>().join("\n\n");
                     self.send(next);
@@ -1929,6 +2016,77 @@ mod path_tests {
         assert!(displayed.contains("@../../file.rs"));
         assert!(!displayed.contains(&base.join("file.rs").display().to_string()));
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_pause_keeps_queued_work_and_diagnostics_out_of_history() {
+        let root = std::env::temp_dir().join(format!("xarness-context-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let skills = Arc::new(Skills::default());
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (bg, _) = tokio::sync::mpsc::unbounded_channel();
+        let (map, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            serde_json::from_str("{}").unwrap(),
+            ToolRegistry::new(root.clone(), skills.clone()),
+            skills,
+            tx,
+            bg,
+            map,
+            false,
+        )
+        .unwrap();
+        app.history.push(Message::User("approved task".into()));
+        app.persist(false);
+        app.queued.push_back("next task".into());
+        app.notices.push("background report".into());
+        let stats = metrics::Request {
+            id: "diagnostic-marker".into(),
+            ..metrics::Request::new()
+        };
+        app.on_agent_event(
+            app.run_id + 1,
+            AgentEvent::RequestStarted(Box::new(stats.clone())),
+        );
+        app.on_background(BackgroundEvent::Event(AgentEvent::Diagnostic(
+            serde_json::json!({ "event": "stale-background-marker", "agent": "old#bg1" }),
+        )));
+        let path = session::list(&root)[0].path.clone();
+        let initial = std::fs::read_to_string(&path).unwrap();
+        assert!(!initial.contains("diagnostic-marker"));
+        assert!(!initial.contains("stale-background-marker"));
+        app.on_agent_event(app.run_id, AgentEvent::RequestStarted(Box::new(stats)));
+        app.on_agent_event(
+            app.run_id,
+            AgentEvent::ContextFull {
+                prompt: 17_000,
+                reserve: 8192,
+                window: 24_576,
+            },
+        );
+        app.on_agent_event(app.run_id, AgentEvent::Finished);
+        assert!(app.context_blocked);
+        assert_eq!(app.queued.len(), 1);
+        assert_eq!(app.notices.len(), 1);
+        assert!(!app.is_running());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("diagnostic-marker"));
+        assert!(raw.contains("context_full"));
+        let (_, history, _) = Session::open(path.clone()).unwrap();
+        assert!(matches!(&history[..], [Message::User(t)] if t == "approved task"));
+        app.on_agent_event(
+            app.run_id,
+            AgentEvent::Compacted(vec![Message::User("summary".into())]),
+        );
+        assert!(!app.context_blocked);
+        let (_, history, _) = Session::open(path.clone()).unwrap();
+        assert!(matches!(&history[..], [Message::User(t)] if t == "summary"));
+        assert!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .contains("approved task")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

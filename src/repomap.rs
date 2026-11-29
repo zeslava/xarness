@@ -315,6 +315,85 @@ fn tags(
     src: &str,
     skip_tests: bool,
 ) -> (Vec<Def>, Vec<String>) {
+    if config.language == tree_sitter_svelte_ng::LANGUAGE.into() {
+        return svelte_tags(ctx, config, src);
+    }
+    code_tags(ctx, config, src, skip_tests)
+}
+
+/// Parse the component structurally, then use the existing tag queries for embedded scripts.
+/// Offsets stay relative to the original component, including scripts starting mid-line.
+fn svelte_tags(
+    ctx: &mut TagsContext,
+    config: &TagsConfiguration,
+    src: &str,
+) -> (Vec<Def>, Vec<String>) {
+    let (mut defs, mut refs) = code_tags(ctx, config, src, false);
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&config.language).is_err() {
+        return (defs, refs);
+    }
+    let Some(tree) = parser.parse(src, None) else {
+        return (defs, refs);
+    };
+    let langs = languages();
+    let mut nodes = vec![tree.root_node()];
+    while let Some(node) = nodes.pop() {
+        let mut cursor = node.walk();
+        if node.kind() != "script_element" {
+            nodes.extend(node.named_children(&mut cursor));
+            continue;
+        }
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        let ts = children
+            .iter()
+            .find(|n| n.kind() == "start_tag")
+            .is_some_and(|start| {
+                start.named_children(&mut start.walk()).any(|attr| {
+                    attr.kind() == "attribute"
+                        && attr
+                            .named_child(0)
+                            .is_some_and(|name| &src[name.byte_range()] == "lang")
+                        && attr.named_child(1).is_some_and(|value| {
+                            matches!(
+                                src[value.byte_range()].trim_matches(['\'', '"']),
+                                "ts" | "typescript"
+                            )
+                        })
+                })
+            });
+        let script_config = if ts {
+            langs.ts.as_ref()
+        } else {
+            langs.js.as_ref()
+        };
+        let Some(script_config) = script_config else {
+            continue;
+        };
+        for body in children.iter().filter(|n| n.kind() == "raw_text") {
+            // Multiple definitions on one line are common in compact component scripts.
+            let (mut script_defs, script_refs) =
+                code_tags(ctx, script_config, &src[body.byte_range()], false);
+            for def in &mut script_defs {
+                def.line += body.start_position().row;
+                def.start += body.start_position().row;
+                def.end += body.start_position().row;
+                def.name_byte += body.start_byte();
+            }
+            defs.extend(script_defs);
+            refs.extend(script_refs);
+        }
+    }
+    defs.sort_by_key(|d| d.name_byte);
+    (defs, refs)
+}
+
+fn code_tags(
+    ctx: &mut TagsContext,
+    config: &TagsConfiguration,
+    src: &str,
+    skip_tests: bool,
+) -> (Vec<Def>, Vec<String>) {
     let Ok((tags, _)) = ctx.generate_tags(config, src.as_bytes(), None) else {
         return (Vec::new(), Vec::new());
     };
@@ -483,6 +562,9 @@ const RUST_REFS_QUERY: &str = r#"
 /// The grammar crate ships no tags query.
 const BASH_QUERY: &str = "(function_definition name: (word) @name) @definition.function";
 
+const SVELTE_QUERY: &str =
+    "(snippet_statement (snippet_start (snippet_name) @name)) @definition.function";
+
 pub(crate) struct Languages {
     rust: Option<TagsConfiguration>,
     go: Option<TagsConfiguration>,
@@ -491,6 +573,7 @@ pub(crate) struct Languages {
     tsx: Option<TagsConfiguration>,
     python: Option<TagsConfiguration>,
     bash: Option<TagsConfiguration>,
+    svelte: Option<TagsConfiguration>,
 }
 
 impl Languages {
@@ -527,6 +610,7 @@ impl Languages {
                 tree_sitter_python::TAGS_QUERY,
             ),
             bash: config(tree_sitter_bash::LANGUAGE.into(), BASH_QUERY),
+            svelte: config(tree_sitter_svelte_ng::LANGUAGE.into(), SVELTE_QUERY),
         }
     }
 
@@ -540,6 +624,7 @@ impl Languages {
             "tsx" => self.tsx.as_ref(),
             "py" | "pyi" => self.python.as_ref(),
             "sh" | "bash" => self.bash.as_ref(),
+            "svelte" => self.svelte.as_ref(),
             _ => None,
         }
     }
@@ -559,6 +644,67 @@ mod tests {
         assert!(langs.tsx.is_some());
         assert!(langs.python.is_some());
         assert!(langs.bash.is_some());
+        assert!(langs.svelte.is_some());
+    }
+
+    #[test]
+    fn svelte_scripts_and_snippets_preserve_source_locations_and_scopes() {
+        let src = r#"<!-- <script>function commented() {}</script> -->
+<p>Заголовок 🦀</p>
+<script context="module">export function shared() { return 1; }</script>
+<script lang='ts'>
+  interface Props { title: string; }
+  /** Save the title. */
+  const save = async (title: string) => {
+    return shared() + title;
+  };
+  function outer() {
+    const inner = () => save('x');
+  }
+</script>
+{#snippet row(title)}
+  <span>{title}</span>
+{/snippet}
+<style>.title::before { content: 'function fake() {}'; }</style>
+"#;
+        let config = languages().for_path("TitleEditor.svelte").unwrap();
+        let (defs, refs) = tags(&mut TagsContext::new(), config, src, true);
+        let names: Vec<_> = defs.iter().map(|d| d.qualified_name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["shared", "Props", "save", "outer", "outer.inner", "row"]
+        );
+        assert!(refs.iter().any(|r| r == "shared"));
+        for def in &defs {
+            assert_eq!(
+                &src[def.name_byte..def.name_byte + def.name.len()],
+                def.name
+            );
+            assert_eq!(
+                src[..def.name_byte].bytes().filter(|&b| b == b'\n').count() + 1,
+                def.line
+            );
+        }
+        let save = defs.iter().find(|d| d.name == "save").unwrap();
+        assert_eq!((save.start, save.end), (7, 9));
+        let snippet = defs.iter().find(|d| d.name == "row").unwrap();
+        assert_eq!((snippet.start, snippet.end), (14, 16));
+    }
+
+    #[test]
+    fn svelte_inline_scripts_and_javascript_are_not_deduplicated_by_line() {
+        let src = "<p>🦀</p><script>function first() {} const second = () => first();</script>";
+        let defs = defs(
+            &mut TagsContext::new(),
+            languages().for_path("x.svelte").unwrap(),
+            src,
+        );
+        assert_eq!(
+            defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(defs[0].name_byte, src.find("first").unwrap());
+        assert_eq!(defs[1].name_byte, src.find("second").unwrap());
     }
 
     #[test]

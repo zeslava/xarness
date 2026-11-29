@@ -72,7 +72,7 @@ pub struct ModelConfig {
     pub id: String,
     pub name: Option<String>,
     pub max_tokens: Option<u32>,
-    /// Model context size in tokens; when set, old history is trimmed to fit.
+    /// Actual model context size; requests pause rather than discard history when it fills.
     pub context_window: Option<u32>,
     pub temperature: Option<f32>,
     pub think: Option<ThinkConfig>,
@@ -90,16 +90,17 @@ pub struct ThinkConfig {
     pub levels: IndexMap<String, Value>,
 }
 
-/// `think` is a full `{ default, levels }` table, the name of a built-in preset, or a list of
-/// `reasoning_effort` values. In the full table `levels` may also be such a list.
+/// `think` accepts explicit patches, a preset name, or a list of `reasoning_effort` values.
+/// A table can select a preset with `kind` and restrict its levels with a list.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ThinkSpec {
     Preset(String),
     Efforts(Vec<String>),
     Full {
+        kind: Option<String>,
         default: Option<String>,
-        levels: Levels,
+        levels: Option<Levels>,
     },
 }
 
@@ -115,17 +116,55 @@ impl TryFrom<ThinkSpec> for ThinkConfig {
 
     fn try_from(spec: ThinkSpec) -> Result<Self, String> {
         Ok(match spec {
-            ThinkSpec::Full { default, levels } => Self {
+            ThinkSpec::Full {
+                kind,
                 default,
-                levels: match levels {
-                    Levels::Efforts(efforts) => effort_levels(efforts),
-                    Levels::Patches(levels) => levels,
-                },
-            },
+                levels,
+            } => {
+                let levels = match (kind.as_deref(), levels) {
+                    (Some(kind), Some(Levels::Efforts(names))) => {
+                        if kind == "reasoning_effort" {
+                            effort_levels(names)
+                        } else {
+                            let mut preset = think_preset(kind)?;
+                            let available = preset.keys().cloned().collect::<Vec<_>>().join(", ");
+                            let mut selected = IndexMap::new();
+                            for name in names {
+                                let patch = preset.shift_remove(&name).ok_or_else(|| {
+                                    format!("unknown or duplicate think level `{name}` for `{kind}`; available: {available}")
+                                })?;
+                                selected.insert(name, patch);
+                            }
+                            selected
+                        }
+                    }
+                    (Some(kind), None) => think_preset(kind)?,
+                    (Some(_), Some(Levels::Patches(_))) => {
+                        return Err("think with `kind` expects `levels` to be a list".into());
+                    }
+                    (None, Some(Levels::Efforts(efforts))) => effort_levels(efforts),
+                    (None, Some(Levels::Patches(levels))) => levels,
+                    (None, None) => return Err("think requires `kind` or `levels`".into()),
+                };
+                if kind.is_some() && levels.is_empty() {
+                    return Err("think `levels` must not be empty".into());
+                }
+                if kind.is_some()
+                    && let Some(name) = &default
+                    && !levels.contains_key(name)
+                {
+                    return Err(format!("default think level `{name}` is not in `levels`"));
+                }
+                Self { default, levels }
+            }
             ThinkSpec::Preset(name) => Self {
                 default: None,
-                levels: think_preset(&name)
-                    .ok_or_else(|| format!("unknown think preset `{name}`; available: qwen"))?,
+                levels: if name == "qwen" {
+                    // Preserve the original on/off shorthand without adding sampling fields.
+                    qwen_switch_levels()
+                } else {
+                    think_preset(&name)?
+                },
             },
             ThinkSpec::Efforts(efforts) => Self {
                 default: None,
@@ -145,20 +184,107 @@ fn effort_levels(efforts: Vec<String>) -> IndexMap<String, Value> {
         .collect()
 }
 
-fn think_preset(name: &str) -> Option<IndexMap<String, Value>> {
+fn think_preset(name: &str) -> Result<IndexMap<String, Value>, String> {
     match name {
-        // llama.cpp chat templates with a thinking switch (Qwen3 and alike).
-        "qwen" => Some(
-            [("on", true), ("off", false)]
-                .into_iter()
-                .map(|(l, on)| {
-                    let patch = json!({ "chat_template_kwargs": { "enable_thinking": on } });
-                    (l.to_string(), patch)
-                })
-                .collect(),
-        ),
-        _ => None,
+        "openai" => Ok(named_levels(
+            &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            |level| json!({ "reasoning_effort": api_effort(level) }),
+        )),
+        // Google's OpenAI-compatible endpoint accepts the flat effort parameter too.
+        "gemini" => Ok(named_levels(
+            &["off", "minimal", "low", "medium", "high", "xhigh"],
+            |level| json!({ "reasoning_effort": api_effort(level) }),
+        )),
+        "deepseek" => Ok(named_levels(&["off", "low", "high", "max"], |level| {
+            if level == "off" {
+                json!({ "thinking": { "type": "disabled" } })
+            } else {
+                json!({ "thinking": { "type": "enabled" }, "reasoning_effort": level })
+            }
+        })),
+        // The Anthropic Chat Completions compatibility layer rejects adaptive thinking.
+        // Use its supported budget-based form; budget_tokens must be below max_tokens.
+        "claude" => Ok(named_levels(
+            &["off", "low", "medium", "high", "xhigh"],
+            |level| match level {
+                "off" => json!({ "thinking": { "type": "disabled" } }),
+                _ => {
+                    let budget = match level {
+                        "low" => 1024,
+                        "medium" => 2048,
+                        "high" => 4096,
+                        _ => 8192,
+                    };
+                    json!({ "thinking": { "type": "enabled", "budget_tokens": budget } })
+                }
+            },
+        )),
+        "openrouter" => Ok(named_levels(
+            &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            |level| json!({ "reasoning": { "effort": api_effort(level) } }),
+        )),
+        "reasoning_effort" => Ok(effort_levels(
+            ["low", "medium", "high"].map(String::from).to_vec(),
+        )),
+        // Qwen-style thinking and sampling on llama.cpp, including Bonsai derivatives.
+        "qwen" => Ok(["off", "low", "medium", "high", "xhigh"]
+            .into_iter()
+            .map(|level| {
+                let enabled = level != "off";
+                let mut patch = json!({
+                    "temperature": if enabled { 1.0 } else { 0.7 },
+                    "top_p": if enabled { 0.95 } else { 0.8 },
+                    "top_k": 20,
+                    "min_p": 0.0,
+                    "presence_penalty": if enabled { 0.0 } else { 1.5 },
+                    "repeat_penalty": 1.0,
+                    "chat_template_kwargs": { "enable_thinking": enabled }
+                });
+                if enabled {
+                    patch["reasoning_effort"] =
+                        json!(if level == "xhigh" { "xhigh" } else { "medium" });
+                    let budget = match level {
+                        "low" => Some(512),
+                        "medium" => Some(1024),
+                        "high" => Some(2048),
+                        _ => None,
+                    };
+                    if let Some(budget) = budget {
+                        patch["thinking_budget_tokens"] = json!(budget);
+                        patch["reasoning_budget_message"] =
+                            json!("Conclude your reasoning and provide the answer or tool call.");
+                    }
+                }
+                (level.to_string(), patch)
+            })
+            .collect()),
+        _ => Err(format!(
+            "unknown think preset `{name}`; available: openai, qwen, deepseek, claude, gemini, openrouter, reasoning_effort"
+        )),
     }
+}
+
+fn named_levels(names: &[&str], patch: impl Fn(&str) -> Value) -> IndexMap<String, Value> {
+    names
+        .iter()
+        .map(|name| (name.to_string(), patch(name)))
+        .collect()
+}
+
+fn api_effort(level: &str) -> &str {
+    if level == "off" { "none" } else { level }
+}
+
+fn qwen_switch_levels() -> IndexMap<String, Value> {
+    [("on", true), ("off", false)]
+        .into_iter()
+        .map(|(level, enabled)| {
+            (
+                level.to_string(),
+                json!({ "chat_template_kwargs": { "enable_thinking": enabled } }),
+            )
+        })
+        .collect()
 }
 
 /// One MCP server: `command` (stdio) or `url` (streamable HTTP), checked when connecting.
@@ -384,6 +510,229 @@ pub(crate) fn merge(base: &mut Value, over: Value) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn api_presets_offer_named_levels_without_explicit_patches() {
+        for (kind, names) in [
+            (
+                "openai",
+                vec!["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            ),
+            ("qwen", vec!["off", "low", "medium", "high", "xhigh"]),
+            ("deepseek", vec!["off", "low", "high", "max"]),
+            ("claude", vec!["off", "low", "medium", "high", "xhigh"]),
+            (
+                "gemini",
+                vec!["off", "minimal", "low", "medium", "high", "xhigh"],
+            ),
+            (
+                "openrouter",
+                vec!["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            ),
+        ] {
+            let think: ThinkConfig = serde_json::from_value(json!({
+                "kind": kind, "default": "high"
+            }))
+            .unwrap();
+            assert_eq!(think.default.as_deref(), Some("high"), "{kind}");
+            assert_eq!(
+                think.levels.keys().map(String::as_str).collect::<Vec<_>>(),
+                names,
+                "{kind}"
+            );
+            if kind != "qwen" {
+                let shorthand: ThinkConfig = serde_json::from_value(json!(kind)).unwrap();
+                assert_eq!(shorthand.default, None);
+                assert_eq!(shorthand.levels, think.levels, "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn deepseek_levels_can_be_restricted_and_reordered() {
+        let think: ThinkConfig = serde_json::from_value(json!({
+            "kind": "deepseek", "default": "high", "levels": ["high", "off", "low"]
+        }))
+        .unwrap();
+        assert_eq!(
+            think.levels.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["high", "off", "low"]
+        );
+        assert_eq!(
+            think.levels["low"],
+            json!({"thinking": {"type": "enabled"}, "reasoning_effort": "low"})
+        );
+    }
+
+    #[test]
+    fn claude_levels_use_compatibility_budgets_instead_of_adaptive_thinking() {
+        let think: ThinkConfig = serde_json::from_value(json!({ "kind": "claude" })).unwrap();
+        assert_eq!(
+            think.levels["low"],
+            json!({ "thinking": { "type": "enabled", "budget_tokens": 1024 } })
+        );
+        assert_eq!(think.levels["medium"]["thinking"]["budget_tokens"], 2048);
+        assert_eq!(think.levels["high"]["thinking"]["budget_tokens"], 4096);
+        assert_eq!(think.levels["xhigh"]["thinking"]["budget_tokens"], 8192);
+    }
+
+    #[test]
+    fn qwen_preset_expands_sampling_and_budgets() {
+        let think: ThinkConfig = serde_json::from_value(json!({
+            "kind": "qwen",
+            "default": "medium",
+            "levels": ["off", "low", "medium", "high", "xhigh"]
+        }))
+        .unwrap();
+        assert_eq!(think.default.as_deref(), Some("medium"));
+        assert_eq!(
+            think.levels.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["off", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            think.levels["off"],
+            json!({
+                "temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0,
+                "presence_penalty": 1.5, "repeat_penalty": 1.0,
+                "chat_template_kwargs": { "enable_thinking": false }
+            })
+        );
+        assert_eq!(
+            think.levels["low"],
+            json!({
+                "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+                "presence_penalty": 0.0, "repeat_penalty": 1.0,
+                "reasoning_effort": "medium",
+                "chat_template_kwargs": { "enable_thinking": true },
+                "thinking_budget_tokens": 512,
+                "reasoning_budget_message": "Conclude your reasoning and provide the answer or tool call."
+            })
+        );
+        assert_eq!(think.levels["medium"]["thinking_budget_tokens"], 1024);
+        assert_eq!(think.levels["high"]["thinking_budget_tokens"], 2048);
+        let xhigh = &think.levels["xhigh"];
+        assert_eq!(xhigh["reasoning_effort"], "xhigh");
+        assert_eq!(xhigh["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(
+            !xhigh
+                .as_object()
+                .unwrap()
+                .contains_key("thinking_budget_tokens")
+        );
+        assert!(
+            !xhigh
+                .as_object()
+                .unwrap()
+                .contains_key("reasoning_budget_message")
+        );
+    }
+
+    #[test]
+    fn typed_think_filters_levels_and_inherits_at_model_resolution() {
+        let config: Config = serde_json::from_value(json!({
+            "providers": { "local": {
+                "base_url": "http://localhost/v1",
+                "think": { "kind": "qwen", "default": "off", "levels": ["xhigh", "off"] },
+                "models": [
+                    { "id": "inherited" },
+                    { "id": "override", "think": "qwen" }
+                ]
+            } }
+        }))
+        .unwrap();
+        let (_, model) = config.resolve_model("local/inherited").unwrap();
+        let think = model.think.unwrap();
+        assert_eq!(think.default.as_deref(), Some("off"));
+        assert_eq!(
+            think.levels.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["xhigh", "off"]
+        );
+        let (_, model) = config.resolve_model("local/override").unwrap();
+        let think = model.think.unwrap();
+        assert_eq!(think.levels.len(), 2);
+        assert_eq!(think.default, None);
+        assert_eq!(
+            think.levels["on"],
+            json!({ "chat_template_kwargs": { "enable_thinking": true } })
+        );
+    }
+
+    #[test]
+    fn think_keeps_legacy_forms_and_literal_effort_names() {
+        let expected = json!({ "reasoning_effort": "custom" });
+        for spec in [
+            json!(["custom"]),
+            json!({ "default": "custom", "levels": ["custom"] }),
+            json!({ "default": "custom", "levels": { "custom": expected.clone() } }),
+            json!({ "kind": "reasoning_effort", "levels": ["custom"] }),
+        ] {
+            let think: ThinkConfig = serde_json::from_value(spec).unwrap();
+            assert_eq!(think.levels["custom"], expected);
+        }
+        let think: ThinkConfig = serde_json::from_value(json!("qwen")).unwrap();
+        assert_eq!(think.default, None);
+        assert_eq!(think.levels.len(), 2);
+        assert_eq!(
+            think.levels["off"],
+            json!({ "chat_template_kwargs": { "enable_thinking": false } })
+        );
+        let typed: ThinkConfig = serde_json::from_value(json!({ "kind": "qwen" })).unwrap();
+        assert_eq!(
+            typed.levels.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["off", "low", "medium", "high", "xhigh"]
+        );
+    }
+
+    #[test]
+    fn typed_think_rejects_invalid_presets_levels_and_defaults() {
+        for (spec, message) in [
+            (json!({ "kind": "unknown" }), "unknown think preset"),
+            (
+                json!({ "kind": "deepseek", "levels": ["medium"] }),
+                "think level `medium`",
+            ),
+            (
+                json!({ "kind": "gemini", "levels": ["max"] }),
+                "think level `max`",
+            ),
+            (
+                json!({ "kind": "openai", "levels": ["high", "high"] }),
+                "duplicate think level",
+            ),
+            (
+                json!({ "kind": "openrouter", "levels": ["low"], "default": "high" }),
+                "default think level",
+            ),
+            (
+                json!({ "kind": "claude", "levels": [] }),
+                "must not be empty",
+            ),
+            (
+                json!({ "kind": "reasoning_effort", "levels": [] }),
+                "must not be empty",
+            ),
+            (
+                json!({ "kind": "qwen", "levels": ["turbo"] }),
+                "think level `turbo`",
+            ),
+            (
+                json!({ "kind": "qwen", "levels": ["off", "off"] }),
+                "duplicate think level",
+            ),
+            (
+                json!({ "kind": "qwen", "levels": ["off"], "default": "low" }),
+                "default think level",
+            ),
+            (
+                json!({ "kind": "qwen", "levels": { "off": {} } }),
+                "expects `levels` to be a list",
+            ),
+            (json!({}), "requires `kind` or `levels`"),
+        ] {
+            let error = serde_json::from_value::<ThinkConfig>(spec).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
 
     #[test]
     fn json_takes_precedence_in_every_layer_with_toml_fallback() {

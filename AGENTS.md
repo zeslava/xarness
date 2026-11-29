@@ -18,8 +18,9 @@ The launch directory is the tools' root.
 - Keep the system prompt and tool schemas stable for KV caching, except
   initial MCP discovery. Rebuild the main repomap only at startup, `/map`
   and compaction; subagent directory maps are cached for the session.
-- Trim whole turns before truncating tool outputs. Preserve skill
-  instructions within their active turn. Cut command outputs must name
+- Never silently drop turns or elide saved tool results to fit context;
+  pause and suggest `/compact` or `/clear`. Preserve skill instructions
+  within their active turn. Cut command outputs must name
   their full spill file; cut file reads must give a continuation offset.
 - Deliver background job/subagent reports between turns, never during an
   active turn. Esc cancels foreground work; background work survives it
@@ -28,6 +29,8 @@ The launch directory is the tools' root.
   Path resolution is lexical, not canonical; outside-root path-tool
   calls require approval. `/plan` is per-turn, not a separate user mode.
 - Persist committed history, not reasoning or live subagent transcripts.
+  Diagnostic JSONL metadata never enters model history. Append compaction
+  checkpoints without deleting the original conversation.
 - Load project `AGENTS.md` only from the working directory at startup.
   Keep only skill names/descriptions in the prompt; load bodies on demand.
 

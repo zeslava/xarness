@@ -459,7 +459,7 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
                     50..75 => Color::Gray,
                     _ => Color::LightRed,
                 };
-                (format!("· ctx {pct}%"), fg)
+                (format!("· ctx {}", kilo(u.used)), fg)
             }
             None => (format!("· ctx {}", kilo(u.used)), Color::DarkGray),
         };

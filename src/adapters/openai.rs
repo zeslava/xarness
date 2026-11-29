@@ -465,3 +465,76 @@ impl DeltaAccumulator {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ThinkConfig;
+
+    #[test]
+    fn think_presets_serialize_into_chat_completions_requests() {
+        for (kind, level, fields) in [
+            ("openai", "high", json!({ "reasoning_effort": "high" })),
+            ("openai", "off", json!({ "reasoning_effort": "none" })),
+            ("gemini", "high", json!({ "reasoning_effort": "high" })),
+            ("gemini", "off", json!({ "reasoning_effort": "none" })),
+            (
+                "deepseek",
+                "high",
+                json!({
+                    "thinking": { "type": "enabled" }, "reasoning_effort": "high"
+                }),
+            ),
+            (
+                "deepseek",
+                "off",
+                json!({ "thinking": { "type": "disabled" } }),
+            ),
+            (
+                "claude",
+                "high",
+                json!({
+                    "thinking": { "type": "enabled", "budget_tokens": 4096 }
+                }),
+            ),
+            (
+                "claude",
+                "off",
+                json!({ "thinking": { "type": "disabled" } }),
+            ),
+            (
+                "openrouter",
+                "high",
+                json!({ "reasoning": { "effort": "high" } }),
+            ),
+            (
+                "openrouter",
+                "off",
+                json!({ "reasoning": { "effort": "none" } }),
+            ),
+        ] {
+            let think: ThinkConfig = serde_json::from_value(json!({
+                "kind": kind, "default": level
+            }))
+            .unwrap();
+            let req = ChatRequest {
+                model: "test-model".into(),
+                max_tokens: Some(16384),
+                temperature: None,
+                messages: vec![Message::User("hello".into())],
+                tools: Vec::new(),
+                extra: Some(think.levels[think.default.as_ref().unwrap()].clone()),
+            };
+            let mut expected = json!({
+                "model": "test-model", "stream": true,
+                "stream_options": { "include_usage": true }, "max_tokens": 16384,
+                "messages": [{ "role": "user", "content": "hello" }]
+            });
+            expected
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            assert_eq!(request_body(&req), expected, "{kind}/{level}");
+        }
+    }
+}

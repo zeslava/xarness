@@ -12,11 +12,13 @@ use crate::domain::message::Message;
 /// (paste placeholders, `/skill args`).
 pub type Shown = HashMap<usize, String>;
 
-/// A file line: a history message, or the log text of the user message on the next line.
+/// Append-only conversation messages, displayed user text, diagnostics and compaction boundaries.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum Line<'a> {
     Shown { shown: std::borrow::Cow<'a, str> },
+    Meta { meta: serde_json::Value },
+    Checkpoint { checkpoint: Vec<Message> },
     Message(std::borrow::Cow<'a, Message>),
 }
 
@@ -24,7 +26,7 @@ enum Line<'a> {
 /// on the first save, so empty sessions leave nothing behind.
 pub struct Session {
     path: PathBuf,
-    /// How many history messages are already in the file.
+    /// How many messages of the current checkpoint's history are already saved.
     saved: usize,
 }
 
@@ -73,6 +75,11 @@ impl Session {
                     shown.insert(history.len(), s.into_owned());
                 }
                 Line::Message(m) => history.push(m.into_owned()),
+                Line::Meta { .. } => {}
+                Line::Checkpoint { checkpoint } => {
+                    history = checkpoint;
+                    shown.clear();
+                }
             }
         }
         let session = Self {
@@ -97,14 +104,45 @@ impl Session {
         Ok(())
     }
 
-    /// For when history was replaced rather than extended (`/compact`).
-    pub fn rewrite(&mut self, history: &[Message], shown: &Shown) -> io::Result<()> {
+    /// Appends a compaction boundary; the original conversation remains available for diagnosis.
+    pub fn checkpoint(&mut self, history: &[Message]) -> io::Result<()> {
         self.ensure_dir()?;
-        let tmp = self.path.with_extension("tmp");
-        fs::write(&tmp, lines(history, 0, shown)?)?;
-        fs::rename(&tmp, &self.path)?;
+        self.append(&Line::Checkpoint {
+            checkpoint: history.to_vec(),
+        })?;
         self.saved = history.len();
         Ok(())
+    }
+
+    /// Diagnostic records are deliberately separate from Message and never loaded into history.
+    pub fn record(&mut self, mut meta: serde_json::Value) -> io::Result<()> {
+        if let Some(object) = meta.as_object_mut() {
+            object.insert(
+                "timestamp_ms".into(),
+                serde_json::json!(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                ),
+            );
+            object.insert(
+                "version".into(),
+                serde_json::json!(env!("CARGO_PKG_VERSION")),
+            );
+        }
+        self.ensure_dir()?;
+        self.append(&Line::Meta { meta })
+    }
+
+    fn append(&self, line: &Line<'_>) -> io::Result<()> {
+        let mut buf = serde_json::to_vec(line)?;
+        buf.push(b'\n');
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?
+            .write_all(&buf)
     }
 
     fn ensure_dir(&self) -> io::Result<()> {
@@ -174,6 +212,7 @@ fn title(path: &Path) -> Option<String> {
                     None
                 }
             },
+            Ok(Line::Meta { .. } | Line::Checkpoint { .. }) => None,
             Err(_) => None,
         })?;
     let line = text.lines().next().unwrap_or_default();
@@ -181,4 +220,61 @@ fn title(path: &Path) -> Option<String> {
         Some((i, _)) => format!("{}…", &line[..i]),
         None => line.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_and_checkpoints_preserve_archive_but_never_become_messages() {
+        let root = std::env::temp_dir().join(format!(
+            "xarness-session-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut session = Session::new(&root);
+        let original = vec![Message::User("original task".into())];
+        let shown = HashMap::from([(0, "shown original task".into())]);
+        session.save(&original, &shown).unwrap();
+        session.record(serde_json::json!({"event": "request_finished", "secret_marker": "diagnostics_only"})).unwrap();
+        let (mut session, history, restored) = Session::open(session.path.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(history).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+        assert_eq!(restored, shown);
+
+        let compacted = vec![Message::User("summary of approved task".into())];
+        session.checkpoint(&compacted).unwrap();
+        let mut current = compacted;
+        current.push(Message::User("continue".into()));
+        session.save(&current, &Shown::new()).unwrap();
+        let (mut session, history, shown) = Session::open(session.path.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&history).unwrap(),
+            serde_json::to_value(&current).unwrap()
+        );
+        assert!(shown.is_empty());
+        assert!(
+            !serde_json::to_string(&history)
+                .unwrap()
+                .contains("diagnostics_only")
+        );
+        session
+            .checkpoint(&[Message::User("second summary".into())])
+            .unwrap();
+        let archive = fs::read_to_string(&session.path).unwrap();
+        assert!(archive.contains("original task"));
+        assert!(archive.contains("summary of approved task"));
+        assert!(archive.contains("diagnostics_only"));
+        assert!(archive.contains("timestamp_ms"));
+        assert_eq!(title(&session.path).unwrap(), "shown original task");
+        let (_, history, _) = Session::open(session.path.clone()).unwrap();
+        assert!(matches!(&history[..], [Message::User(t)] if t == "second summary"));
+        fs::remove_dir_all(root).unwrap();
+    }
 }

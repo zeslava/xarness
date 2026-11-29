@@ -1,8 +1,20 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
 
 /// One model request of the current session, for `/stats`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct Request {
+    pub id: String,
+    pub context_window: Option<u32>,
+    pub window_source: String,
+    pub output_reserve: u32,
+    pub max_tokens: Option<u32>,
+    pub estimate_scale: f64,
+    pub messages: usize,
+    pub outcome: String,
     /// `provider/model`, filled in by the TUI when empty.
     pub model: String,
     /// Subagent that made the request.
@@ -17,21 +29,29 @@ pub struct Request {
     pub duration_ms: u64,
     pub tools: Vec<ToolRun>,
     pub tools_ms: u64,
-    /// Messages dropped from the front of the history to fit the context.
-    pub dropped: usize,
-    /// Tool outputs cut to fit the context.
-    pub cut_outputs: usize,
-    /// Sent again after the server rejected the prompt as too large.
-    pub retried: bool,
     /// Estimated prompt tokens per part: system parts, roles, `tool:<name>` outputs.
     pub context: BTreeMap<String, usize>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct ToolRun {
     pub name: String,
     pub error: bool,
     pub bytes: usize,
+}
+
+impl Request {
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        Self {
+            id: format!("{ms}-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -46,8 +66,7 @@ struct ModelStats {
     decode_ms: u64,
     tool_calls: usize,
     tool_errors: usize,
-    trims: usize,
-    retries: usize,
+    overflows: usize,
 }
 
 #[derive(Default)]
@@ -79,8 +98,7 @@ pub fn summary(reqs: &[Request]) -> String {
         }
         m.tool_calls += r.tools.len();
         m.tool_errors += r.tools.iter().filter(|t| t.error).count();
-        m.trims += (r.dropped > 0 || r.cut_outputs > 0) as usize;
-        m.retries += r.retried as usize;
+        m.overflows += (r.outcome == "context_overflow") as usize;
         for t in &r.tools {
             let s = tools.entry(t.name.as_str()).or_default();
             s.calls += 1;
@@ -117,12 +135,11 @@ pub fn summary(reqs: &[Request]) -> String {
         }
         out.push(line);
         out.push(format!(
-            "  {} tool calls, {} errors ({}%), {} trims, {} overflow retries",
+            "  {} tool calls, {} errors ({}%), {} context overflows",
             m.tool_calls,
             m.tool_errors,
             percent(m.tool_errors as u64, m.tool_calls as u64),
-            m.trims,
-            m.retries
+            m.overflows
         ));
     }
 

@@ -332,6 +332,23 @@ mod tests {
     }
 
     #[test]
+    fn svelte_name_addressing_keeps_unicode_columns_and_detects_script_ambiguity() {
+        let src = "<p>🦀</p><script>function save() {}</script>";
+        assert!(matches!(
+            address(&args("Title.svelte", "save"), src).unwrap(),
+            Address::Position(1, 26)
+        ));
+        let src = "<script module>function save() {}</script>\n<script lang=ts>const save = () => {};</script>";
+        let Address::Ambiguous(candidates) = address(&args("Title.svelte", "save"), src).unwrap()
+        else {
+            panic!("expected both script declarations");
+        };
+        assert_eq!(candidates.lines().count(), 2);
+        assert!(candidates.contains("Title.svelte:1:"));
+        assert!(candidates.contains("Title.svelte:2:"));
+    }
+
+    #[test]
     fn definitions_accept_scalar_array_link_and_empty_but_reject_malformed() {
         let location = json!({"uri":"file:///x.rs","range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}}});
         assert_eq!(locations(location.clone(), false).unwrap().len(), 1);
@@ -580,6 +597,49 @@ mod tests {
             );
             manager.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires svelteserver (svelte-language-server)"]
+    async fn real_svelte_server_finds_script_and_template_usages_by_name() {
+        let root = Workspace::new();
+        root.file("package.json", "{\"type\":\"module\"}");
+        root.file("Title.svelte", "<script lang=\"ts\">\nfunction formatTitle(value: string) { return value.trim(); }\nconst title = formatTitle('hello');\n</script>\n<h1>{formatTitle(title)}</h1>\n");
+        let config = serde_json::from_value(json!({
+            "command":"svelteserver", "args":["--stdio"], "filetypes":{"svelte":"svelte"}
+        }))
+        .unwrap();
+        let manager = Arc::new(
+            Manager::new(std::collections::BTreeMap::from([(
+                "svelte".into(),
+                config,
+            )]))
+            .unwrap(),
+        );
+        let tools = ToolRegistry::new(root.0.clone(), Arc::new(Skills::default()))
+            .with_lsp(manager.clone());
+        let usages = tools
+            .run(
+                Access::ReadOnly,
+                None,
+                "find_usages",
+                r#"{"path":"Title.svelte","name":"formatTitle"}"#,
+            )
+            .await;
+        let definition = tools
+            .run(
+                Access::ReadOnly,
+                None,
+                "goto_definition",
+                r#"{"path":"Title.svelte","name":"formatTitle"}"#,
+            )
+            .await;
+        manager.shutdown().await;
+        let usages = usages.unwrap();
+        assert!(usages.contains("Title.svelte:3:"), "{usages}");
+        assert!(usages.contains("Title.svelte:5:"), "{usages}");
+        assert!(!usages.contains("Title.svelte:2:"), "{usages}");
+        assert!(definition.unwrap().contains("Title.svelte:2:"));
     }
 
     #[tokio::test]

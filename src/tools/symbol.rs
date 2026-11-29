@@ -310,6 +310,29 @@ mod tests {
     }
 
     #[test]
+    fn svelte_reads_named_bodies_and_directory_search_without_template_or_css() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        let src = "<script lang=ts>\n// Сохранить название\nconst save = async (name: string) => {\n  return name.trim();\n};\n</script>\n<h1>Keep template out of the result</h1>\n<style>\n".to_string()
+            + &".unused { color: red; }\n".repeat(160) + "</style>\n";
+        root.file("Title.svelte", &src);
+        let tool = ReadSymbol;
+        let result = tool
+            .call(json!({"path":"Title.svelte","name":"save"}), &root.0)
+            .unwrap();
+        assert_eq!(
+            result,
+            "Title.svelte:2-5 [save]\n    2\t// Сохранить название\n    3\tconst save = async (name: string) => {\n    4\t  return name.trim();\n    5\t};\n"
+        );
+        let directory = tool
+            .call(json!({"path":".","name":["save"]}), &root.0)
+            .unwrap();
+        assert_eq!(directory, result);
+        let outline = tool.call(json!({"path":"Title.svelte"}), &root.0).unwrap();
+        assert!(outline.contains("3-5 const save"), "{outline}");
+        assert!(!outline.contains("unused"));
+    }
+
+    #[test]
     fn qualified_name_picks_impl() {
         let out = source(SRC, &defs(), &["A::new"], "x.rs", &mut MAX_LINES.clone()).unwrap();
         assert_eq!(

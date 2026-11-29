@@ -33,6 +33,7 @@ arboard = { version = "3.7.0", default-features = false, features = ["wayland-da
 unicode-width = "0.2"
 tree-sitter-python = "0.25.0"
 tree-sitter-bash = "0.25.1"
+tree-sitter-svelte-ng = "1.0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
