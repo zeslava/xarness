@@ -323,6 +323,8 @@ pub struct App {
     pub selection: Option<Selection>,
     /// Set when a drag ends; the next draw copies the selection, as it has the rendered log.
     pub copy: bool,
+    /// Discard the terminal's diff buffer and repaint after external screen corruption.
+    pub redraw: bool,
     pub clipboard: Clipboard,
     /// Monotonic origin shared by every spinner frame.
     pub animation_started: Instant,
@@ -427,6 +429,7 @@ impl App {
             unseen: 0,
             selection: None,
             copy: false,
+            redraw: false,
             clipboard: Clipboard::new(),
             animation_started: Instant::now(),
             running: None,
@@ -681,6 +684,10 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let quit_armed = std::mem::take(&mut self.quit_armed);
+        if ctrl && key.code == KeyCode::Char('l') {
+            self.redraw = true;
+            return;
+        }
         // Shift+Enter needs the kitty keyboard protocol; Alt+Enter and Ctrl+J work everywhere.
         let newline = match key.code {
             KeyCode::Enter => alt || key.modifiers.contains(KeyModifiers::SHIFT),
@@ -2178,6 +2185,15 @@ mod path_tests {
             )));
         }
         assert_eq!(app.input, "queued input");
+        for ch in ['l', 'д'] {
+            app.on_term_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::CONTROL,
+            )));
+            assert!(std::mem::take(&mut app.redraw));
+            assert_eq!(app.input, "queued input");
+            assert!(app.is_running());
+        }
         let next = start + Duration::from_millis(34);
         assert!(frames.due(next, true));
         terminal

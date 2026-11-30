@@ -1,6 +1,6 @@
 [package]
 name = "xarness"
-version = "0.16.2"
+version = "0.16.3"
 edition = "2024"
 
 [dependencies]
@@ -34,6 +34,9 @@ unicode-width = "0.2"
 tree-sitter-python = "0.25.0"
 tree-sitter-bash = "0.25.1"
 tree-sitter-svelte-ng = "1.0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

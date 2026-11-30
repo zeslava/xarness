@@ -3,6 +3,7 @@ mod agent;
 mod config;
 mod domain;
 mod metrics;
+mod process;
 mod repomap;
 mod session;
 mod skills;

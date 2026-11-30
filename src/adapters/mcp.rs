@@ -49,6 +49,7 @@ async fn connect(name: &str, cfg: &McpServerConfig, root: &Path) -> Result<Vec<A
         (Some(command), None) => {
             let mut cmd = tokio::process::Command::new(command);
             cmd.args(&cfg.args).envs(&cfg.env).current_dir(root);
+            crate::process::detach_terminal(cmd.as_std_mut());
             // The server's stderr would draw over the TUI.
             let (transport, _) = TokioChildProcess::builder(cmd)
                 .stderr(Stdio::null())

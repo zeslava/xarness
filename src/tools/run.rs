@@ -87,7 +87,7 @@ impl RunCommand {
                 break Some(status);
             }
             if start.elapsed() > TIMEOUT {
-                let _ = child.kill();
+                crate::process::kill_group(&mut child);
                 let _ = child.wait();
                 break None;
             }
@@ -121,7 +121,11 @@ pub(super) fn shell(command: &str, root: &Path) -> Command {
         .env("NO_COLOR", "1")
         .env("CARGO_TERM_COLOR", "never")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped());
+        .stdout(Stdio::piped())
+        // Even startup diagnostics must not inherit the TUI's stderr. The shell merges
+        // subsequent stderr into stdout before running the user's command.
+        .stderr(Stdio::null());
+    crate::process::detach_terminal(&mut cmd);
     cmd
 }
 
@@ -214,4 +218,54 @@ fn clipped(lines: &[&str]) -> String {
         .iter()
         .map(|l| format!("{}\n", super::clip(l, MAX_LINE_CHARS)))
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_cannot_read_input_or_open_the_controlling_terminal() {
+        let output = shell(
+            "if read -r answer; then exit 11; fi\n\
+             if (exec 3<>/dev/tty) 2>/dev/null; then exit 12; fi\n\
+             printf 'stdout\\n'; printf 'stderr\\n' >&2",
+            Path::new("."),
+        )
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"stdout\nstderr\n");
+        assert!(output.stderr.is_empty());
+    }
+
+    #[test]
+    fn command_session_and_descendants_are_isolated_and_killed_together() {
+        let mut child = shell("sleep 30 & printf ready; wait", Path::new("."))
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut ready = [0; 5];
+        stdout.read_exact(&mut ready).unwrap();
+        // SAFETY: these calls only query session/process-group ids, with no pointers.
+        let (session, group) = unsafe {
+            (
+                libc::getsid(child.id() as _),
+                libc::getpgid(child.id() as _),
+            )
+        };
+        crate::process::kill_group(&mut child);
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        assert_eq!(session, child.id() as libc::pid_t);
+        assert_eq!(group, child.id() as libc::pid_t);
+        // The grandchild must not keep the output pipe open after killing the shell.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut rest = Vec::new();
+            tx.send(stdout.read_to_end(&mut rest)).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        reader.join().unwrap();
+    }
 }

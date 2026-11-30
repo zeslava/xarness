@@ -287,14 +287,17 @@ pub struct Connection {
 
 impl Connection {
     async fn start(name: String, config: LspServerConfig, root: PathBuf) -> Result<Arc<Self>> {
-        let mut child = tokio::process::Command::new(&config.command)
+        let mut command = tokio::process::Command::new(&config.command);
+        command
             .args(&config.args)
             .envs(&config.env)
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        crate::process::detach_terminal(command.as_std_mut());
+        let mut child = command
             .spawn()
             .with_context(|| format!("spawning `{}`", config.command))?;
         let (mut stdin, stdout, mut stderr) = (

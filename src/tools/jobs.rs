@@ -52,7 +52,7 @@ impl Job {
         if self.poll().is_some() {
             return;
         }
-        kill_group(&mut self.child);
+        crate::process::kill_group(&mut self.child);
         self.status = self.child.wait().ok();
     }
 
@@ -88,11 +88,7 @@ impl Jobs {
 
     /// Returns the 1-based job id.
     pub fn start(self: &Arc<Self>, command: &str, root: &Path) -> Result<usize> {
-        let mut cmd = run::shell(command, root);
-        // Its own process group, so a kill also reaches whatever the shell spawned.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut child = cmd.spawn().context("spawning sh")?;
+        let mut child = run::shell(command, root).spawn().context("spawning sh")?;
         let stdout = child.stdout.take().context("no stdout")?;
         let (output, _) = run::collect(stdout, OUTPUT_CAP);
         let id = {
@@ -155,18 +151,6 @@ impl Drop for Jobs {
             job.kill();
         }
     }
-}
-
-#[cfg(unix)]
-fn kill_group(child: &mut Child) {
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", "--", &format!("-{}", child.id())])
-        .status();
-}
-
-#[cfg(not(unix))]
-fn kill_group(child: &mut Child) {
-    let _ = child.kill();
 }
 
 fn exit_label(s: ExitStatus) -> String {

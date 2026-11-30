@@ -11,6 +11,7 @@ mod ui;
 use std::sync::Arc;
 
 use anyhow::Result;
+use crossterm::SynchronizedUpdate;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -102,7 +103,15 @@ async fn event_loop(
         if frames.due(now, animated) {
             let now = now.into_std();
             app.on_tick(now);
-            terminal.draw(|f| ui::draw(f, &mut app, now))?;
+            // Present a complete frame at once. In terminals with synchronized updates,
+            // scrolling log changes cannot be displayed halfway through repainting input.
+            std::io::stdout().sync_update(|_| -> std::io::Result<()> {
+                if std::mem::take(&mut app.redraw) {
+                    terminal.clear()?;
+                }
+                terminal.draw(|f| ui::draw(f, &mut app, now))?;
+                Ok(())
+            })??;
             frames.drawn(tokio::time::Instant::now());
         }
         let animated = app.is_running() || app.has_background() || app.flash().is_some();

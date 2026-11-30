@@ -68,6 +68,8 @@ When started without a configuration, xarness tries to create `~/.config/xarness
 
 The directory you launch from becomes the working root: reading, writing and editing files outside it require approval. Shell commands run from this directory and also require approval; this is not OS-level process isolation. Ordinary file edits inside the project are applied without a separate prompt.
 
+Shell commands run without interactive input. On Unix, commands, MCP servers and LSP servers start without a controlling terminal, so a password prompt through `/dev/tty` cannot steal input or corrupt the screen. Complete any interactive password authentication in a separate terminal beforehand.
+
 ## Configuration
 
 Both JSON and TOML are supported; all examples below use JSON. Settings are read at startup and merged in this order:
@@ -357,7 +359,7 @@ By default, consecutive subagent calls in a single response run in parallel; bac
 | `/stats` | Show statistics. |
 | `/help`, `/quit` | Show help / quit. |
 
-`Enter` sends a message; `Shift+Enter` / `Alt+Enter` / `Ctrl+J` insert a new line; `Tab` completes commands and arguments. `Esc` interrupts the current turn or closes the subagent pane. Background tasks continue after an interruption. `PgUp` / `PgDn` and the mouse wheel scroll the conversation; `↑` / `↓` browse input history. In an approval prompt, choose an option with the arrow keys or `Tab`, then press `Enter`.
+`Enter` sends a message; `Shift+Enter` / `Alt+Enter` / `Ctrl+J` insert a new line; `Tab` completes commands and arguments. `Esc` interrupts the current turn or closes the subagent pane. Background tasks continue after an interruption. `PgUp` / `PgDn` and the mouse wheel scroll the conversation; `↑` / `↓` browse input history. `Ctrl+L` fully redraws the screen to clear display artifacts. In an approval prompt, choose an option with the arrow keys or `Tab`, then press `Enter`.
 
 Sessions are saved automatically in `./.xarness/sessions/`. To continue the latest session in the same project:
 
