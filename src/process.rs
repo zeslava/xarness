@@ -24,13 +24,20 @@ pub fn detach_terminal(command: &mut Command) {
 
 /// For a child created by `detach_terminal`, kill its descendants as well as the shell.
 pub fn kill_group(child: &mut Child) {
+    kill_process_group(child.id());
+    // Also try the child directly if it has already changed its process group.
+    let _ = child.kill();
+}
+
+/// The group id stays available even after an async wait has reaped its shell.
+pub fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         // SAFETY: the child pid is a valid process group id; no pointers are involved.
         unsafe {
-            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
         }
     }
-    // Also try the child directly if it has already changed its process group.
-    let _ = child.kill();
+    #[cfg(not(unix))]
+    let _ = pid;
 }

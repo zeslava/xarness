@@ -361,7 +361,7 @@ By default, consecutive subagent calls in a single response run in parallel; bac
 
 `Enter` sends a message; `Shift+Enter` / `Alt+Enter` / `Ctrl+J` insert a new line; `Tab` completes commands and arguments. `Esc` interrupts the current turn or closes the subagent pane. Background tasks continue after an interruption. `PgUp` / `PgDn` and the mouse wheel scroll the conversation; `↑` / `↓` browse input history. `Ctrl+L` fully redraws the screen to clear display artifacts. In an approval prompt, choose an option with the arrow keys or `Tab`, then press `Enter`.
 
-Sessions are saved automatically in `./.xarness/sessions/`. To continue the latest session in the same project:
+Sessions are saved automatically in `./.xarness/sessions/`. Saving and loading run in the background in order; normal exit waits for pending writes to finish. Save failures are shown in the interface. To continue the latest session in the same project:
 
 ```bash
 xarness --continue

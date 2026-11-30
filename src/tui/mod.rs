@@ -95,50 +95,60 @@ async fn event_loop(
     mut job_rx: mpsc::UnboundedReceiver<String>,
     mut map_rx: mpsc::UnboundedReceiver<Option<crate::repomap::RepoMap>>,
 ) -> Result<()> {
-    let mut events = EventStream::new();
-    let mut frames = render::Frames::new(tokio::time::Instant::now());
-    while !app.quit {
-        let now = tokio::time::Instant::now();
-        let animated = app.is_running() || app.has_background() || app.flash().is_some();
-        if frames.due(now, animated) {
-            let now = now.into_std();
-            app.on_tick(now);
-            // Present a complete frame at once. In terminals with synchronized updates,
-            // scrolling log changes cannot be displayed halfway through repainting input.
-            std::io::stdout().sync_update(|_| -> std::io::Result<()> {
-                if std::mem::take(&mut app.redraw) {
-                    terminal.clear()?;
-                }
-                terminal.draw(|f| ui::draw(f, &mut app, now))?;
-                Ok(())
-            })??;
-            frames.drawn(tokio::time::Instant::now());
+    let result: Result<()> = async {
+        let mut events = EventStream::new();
+        let mut frames = render::Frames::new(tokio::time::Instant::now());
+        while !app.quit {
+            let now = tokio::time::Instant::now();
+            let animated = app.is_running() || app.has_background() || app.flash().is_some();
+            if frames.due(now, animated) {
+                let now = now.into_std();
+                app.on_tick(now);
+                // Present a complete frame at once. In terminals with synchronized updates,
+                // scrolling log changes cannot be displayed halfway through repainting input.
+                std::io::stdout().sync_update(|_| -> std::io::Result<()> {
+                    if std::mem::take(&mut app.redraw) {
+                        terminal.clear()?;
+                    }
+                    terminal.draw(|f| ui::draw(f, &mut app, now))?;
+                    Ok(())
+                })??;
+                frames.drawn(tokio::time::Instant::now());
+            }
+            let animated = app.is_running() || app.has_background() || app.flash().is_some();
+            let mut changed = true;
+            tokio::select! {
+                Some(ev) = events.next() => app.on_term_event(ev?),
+                Some((id, ev)) = rx.recv() => {
+                    // Repeated reasoning deltas carry no new visible state.
+                    changed = id == app.run_id() && !matches!(
+                        &ev, crate::agent::AgentEvent::Thinking
+                            if app.phase.0 == app::Phase::Thinking
+                    );
+                    app.on_agent_event(id, ev);
+                },
+                Some(ev) = background_rx.recv() => app.on_background(ev),
+                Some(servers) = mcp_rx.recv() => app.on_mcp(servers),
+                Some(report) = job_rx.recv() => app.on_job(report),
+                Some(map) = map_rx.recv() => app.on_repo_map(map),
+                _ = app.paths.receive() => {},
+                _ = app.location.receive() => {},
+                Some(event) = app.writer.events.recv() => app.on_session(event),
+                _ = tokio::time::sleep_until(frames.deadline()), if frames.pending(animated) => {
+                    changed = false;
+                },
+            }
+            app.refresh_paths();
+            if changed {
+                frames.invalidate();
+            }
         }
-        let animated = app.is_running() || app.has_background() || app.flash().is_some();
-        let mut changed = true;
-        tokio::select! {
-            Some(ev) = events.next() => app.on_term_event(ev?),
-            Some((id, ev)) = rx.recv() => {
-                // Repeated reasoning deltas carry no new visible state.
-                changed = id == app.run_id() && !matches!(
-                    &ev, crate::agent::AgentEvent::Thinking
-                        if app.phase.0 == app::Phase::Thinking
-                );
-                app.on_agent_event(id, ev);
-            },
-            Some(ev) = background_rx.recv() => app.on_background(ev),
-            Some(servers) = mcp_rx.recv() => app.on_mcp(servers),
-            Some(report) = job_rx.recv() => app.on_job(report),
-            Some(map) = map_rx.recv() => app.on_repo_map(map),
-            _ = app.paths.receive() => {},
-            _ = tokio::time::sleep_until(frames.deadline()), if frames.pending(animated) => {
-                changed = false;
-            },
-        }
-        app.refresh_paths();
-        if changed {
-            frames.invalidate();
-        }
+        Ok(())
     }
+    .await;
+    // Drain committed writes even on a terminal I/O error, before restoring/exiting.
+    let saved = app.writer.shutdown().await;
+    result?;
+    saved?;
     Ok(())
 }

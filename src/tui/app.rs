@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -296,6 +295,11 @@ pub struct App {
     shown: Shown,
     /// `None` after a failed write, until `/clear` or `/resume` starts over.
     session: Option<Session>,
+    pub writer: session::Writer,
+    sessions: Vec<session::Summary>,
+    session_request: u64,
+    session_loading: bool,
+    session_completion: bool,
     /// Requests of the current session, also recorded as diagnostic metadata.
     metrics: Vec<metrics::Request>,
     token_scale: f64,
@@ -358,7 +362,7 @@ pub struct App {
     pub quit_armed: bool,
     pub quit: bool,
     /// Working directory and git branch; refreshed after each run, which may switch branches.
-    pub location: String,
+    pub location: super::location::Location,
 }
 
 impl App {
@@ -394,7 +398,7 @@ impl App {
         agents.parallel = config.agents_parallel;
         let paths = super::paths::Paths::new(tools.root().to_path_buf());
         let mut app = Self {
-            location: super::location::location(tools.root()),
+            location: super::location::Location::new(tools.root()),
             think: active.as_ref().and_then(|a| default_think(&a.model)),
             active,
             config,
@@ -413,6 +417,11 @@ impl App {
             shown: Shown::new(),
             metrics: Vec::new(),
             session: Some(session),
+            writer: session::Writer::new(),
+            sessions: Vec::new(),
+            session_request: 0,
+            session_loading: false,
+            session_completion: false,
             token_scale: 1.0,
             context_blocked: false,
             usage: None,
@@ -450,19 +459,83 @@ impl App {
             quit: false,
         };
         app.build_map();
+        app.refresh_sessions(false);
         if resume {
-            match session::list(app.tools.root()).into_iter().next() {
-                Some(s) => app.resume(s.path),
-                None => app.log.push(Entry::Info("no saved sessions".into())),
-            }
+            app.resume_index(0);
         }
         Ok(app)
     }
 
-    fn resume(&mut self, path: PathBuf) {
-        match Session::open(path) {
+    fn resume_index(&mut self, index: usize) {
+        self.session_request += 1;
+        if let Err(e) = self
+            .writer
+            .resume(self.tools.root(), index, self.session_request)
+        {
+            self.log
+                .push(Entry::Error(format!("can't load session: {e}")));
+        } else {
+            self.session_loading = true;
+        }
+    }
+
+    fn refresh_sessions(&mut self, show: bool) {
+        if let Err(e) = self.writer.list(self.tools.root(), show) {
+            self.log
+                .push(Entry::Error(format!("can't list sessions: {e}")));
+        }
+    }
+
+    pub fn on_session(&mut self, event: session::Event) {
+        match event {
+            session::Event::Failed { path, error } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.path() == path)
+                {
+                    self.session = None;
+                }
+                self.push_log(Entry::Error(format!("session not saved: {error}")));
+            }
+            session::Event::Loaded { request, result } if request == self.session_request => {
+                self.session_loading = false;
+                let loaded = result.is_ok();
+                self.loaded_session(result);
+                if !loaded {
+                    self.interrupt();
+                } else if !self.queued.is_empty() {
+                    let next = self.queued.drain(..).collect::<Vec<_>>().join("\n\n");
+                    self.send(next);
+                } else if !self.notices.is_empty() && self.active.is_some() {
+                    self.send_notices();
+                }
+            }
+            session::Event::Loaded { .. } => {}
+            session::Event::Listed { sessions, show } => {
+                self.sessions = sessions;
+                if show {
+                    let msg = if self.sessions.is_empty() {
+                        "no saved sessions".into()
+                    } else {
+                        self.sessions
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| format!("{:>2}  {:>9}  {}", i + 1, s.age(), s.title))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    self.log.push(Entry::Info(msg));
+                }
+            }
+        }
+    }
+
+    fn loaded_session(&mut self, result: std::io::Result<(Session, Vec<Message>, Shown)>) {
+        match result {
             Ok((session, history, shown)) => {
                 self.stop_background();
+                self.notices.clear();
                 self.log = history_log(&history, &shown).into();
                 self.log.push(Entry::Info("session resumed".into()));
                 self.history = history;
@@ -485,14 +558,15 @@ impl App {
         let Some(session) = &mut self.session else {
             return;
         };
-        let res = if rewrite {
-            session.checkpoint(&self.history)
-        } else {
-            session.save(&self.history, &self.shown)
-        };
+        let first_save = session.saved_empty();
+        let res = self
+            .writer
+            .save(session, &self.history, &self.shown, rewrite);
         if let Err(e) = res {
             self.session = None;
             self.push_log(Entry::Error(format!("session not saved: {e}")));
+        } else if first_save {
+            self.refresh_sessions(false);
         }
     }
 
@@ -505,7 +579,7 @@ impl App {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || self.session_loading
     }
 
     pub fn model_label(&self) -> String {
@@ -834,6 +908,11 @@ impl App {
     }
 
     pub(super) fn refresh_paths(&mut self) {
+        let session_completion = self.input.starts_with("/resume");
+        if session_completion && !self.session_completion {
+            self.refresh_sessions(false);
+        }
+        self.session_completion = session_completion;
         if self
             .paths
             .refresh(&self.input, self.cursor, self.approval.is_empty())
@@ -887,8 +966,9 @@ impl App {
             }
             "map" => vec![("show".into(), "print the current map".into())],
             "agents" => vec![("list".into(), "defined and running subagents".into())],
-            "resume" => session::list(self.tools.root())
-                .into_iter()
+            "resume" => self
+                .sessions
+                .iter()
                 .enumerate()
                 .map(|(i, s)| ((i + 1).to_string(), format!("{}  {}", s.age(), s.title)))
                 .collect(),
@@ -1170,7 +1250,7 @@ impl App {
         let Some(session) = &mut self.session else {
             return;
         };
-        if let Err(e) = session.record(meta) {
+        if let Err(e) = self.writer.record(session, meta) {
             self.session = None;
             self.push_log(Entry::Error(format!("session not saved: {e}")));
         }
@@ -1231,6 +1311,7 @@ impl App {
     }
 
     fn start_run(&mut self) {
+        self.session_request += 1;
         let Some(run) = self.new_run() else {
             return;
         };
@@ -1240,6 +1321,7 @@ impl App {
     }
 
     fn start_compact(&mut self, focus: Option<String>, automatic: bool) {
+        self.session_request += 1;
         let Some(run) = self.new_run() else {
             self.log.push(Entry::Error(NO_PROVIDERS.into()));
             return;
@@ -1314,6 +1396,9 @@ impl App {
     }
 
     fn interrupt(&mut self) {
+        if std::mem::take(&mut self.session_loading) {
+            self.session_request += 1;
+        }
         Entry::finish_tools(&mut self.log);
         self.approval.retain(|a| a.background);
         self.log.retain(|e| e.agent().is_none());
@@ -1455,6 +1540,7 @@ impl App {
                 self.log.push(Entry::Info(msg));
             }
             Command::Clear => {
+                self.session_request += 1;
                 self.interrupt();
                 self.record_diagnostic(serde_json::json!({ "event": "session_cleared" }));
                 self.stop_background();
@@ -1469,17 +1555,7 @@ impl App {
                 self.log.clear();
             }
             Command::Resume(None) => {
-                let list = session::list(self.tools.root());
-                let msg = if list.is_empty() {
-                    "no saved sessions".into()
-                } else {
-                    list.iter()
-                        .enumerate()
-                        .map(|(i, s)| format!("{:>2}  {:>9}  {}", i + 1, s.age(), s.title))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                self.log.push(Entry::Info(msg));
+                self.refresh_sessions(true);
             }
             Command::Stats => {
                 let mut msg = metrics::summary(&self.metrics);
@@ -1497,18 +1573,13 @@ impl App {
                 self.log.push(Entry::Info(msg));
             }
             Command::Resume(Some(arg)) => {
-                let list = session::list(self.tools.root());
-                let picked = arg
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|n| n.checked_sub(1))
-                    .and_then(|i| list.into_iter().nth(i));
+                let picked = arg.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
                 if self.is_running() {
                     self.log.push(Entry::Error(
                         "a run is active; wait for it or interrupt (Esc)".into(),
                     ));
-                } else if let Some(s) = picked {
-                    self.resume(s.path);
+                } else if let Some(index) = picked {
+                    self.resume_index(index);
                 } else {
                     self.log.push(Entry::Error(format!(
                         "no session `{arg}`; /resume lists them"
@@ -1692,7 +1763,7 @@ impl App {
                 Entry::finish_tools(&mut self.log);
                 self.running = None;
                 self.access = Access::Full;
-                self.location = super::location::location(self.tools.root());
+                self.location.refresh();
                 self.drop_transcripts(|t| !t.background);
                 if self.context_blocked {
                     self.compacting = false;
@@ -1985,6 +2056,13 @@ fn latin_shortcut(mut key: KeyEvent) -> KeyEvent {
 mod path_tests {
     use super::*;
 
+    async fn flush_session(app: &mut App) {
+        app.writer.flush().await.unwrap();
+        while let Ok(event) = app.writer.events.try_recv() {
+            app.on_session(event);
+        }
+    }
+
     #[tokio::test]
     async fn sending_resolves_paths_and_preserves_shown_text() {
         let base = std::env::temp_dir().join(format!("xarness-send-paths-{}", std::process::id()));
@@ -2016,6 +2094,7 @@ mod path_tests {
         assert_eq!(app.shown[&0], shown);
         assert!(matches!(app.log.last_mut(), Some(Entry::User(text)) if text == shown));
 
+        flush_session(&mut app).await;
         let saved = session::list(&root);
         let (_, history, shown) = Session::open(saved[0].path.clone()).unwrap();
         assert!(matches!(&history[0], Message::User(text) if text == &expected));
@@ -2024,12 +2103,26 @@ mod path_tests {
         app.history.clear();
         app.shown.clear();
         app.log.clear();
-        app.resume(saved[0].path.clone());
+        app.resume_index(0);
+        flush_session(&mut app).await;
         assert!(matches!(&app.history[0], Message::User(text) if text == &expected));
         assert_eq!(app.shown, shown);
         let displayed = app.log.prepare(120).text.to_string();
         assert!(displayed.contains("@../../file.rs"));
         assert!(!displayed.contains(&base.join("file.rs").display().to_string()));
+        app.resume_index(0);
+        assert!(app.session_loading);
+        app.command(Command::Clear);
+        let fresh_session = app.session.as_ref().unwrap().path().to_path_buf();
+        flush_session(&mut app).await;
+        assert!(
+            app.history.is_empty(),
+            "a stale resume replaced the cleared history"
+        );
+        assert!(!app.is_running());
+        assert_eq!(app.session.as_ref().unwrap().path(), fresh_session);
+        assert_ne!(fresh_session, saved[0].path);
+        app.writer.shutdown().await.unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -2066,6 +2159,7 @@ mod path_tests {
         app.on_background(BackgroundEvent::Event(AgentEvent::Diagnostic(
             serde_json::json!({ "event": "stale-background-marker", "agent": "old#bg1" }),
         )));
+        flush_session(&mut app).await;
         let path = session::list(&root)[0].path.clone();
         let initial = std::fs::read_to_string(&path).unwrap();
         assert!(!initial.contains("diagnostic-marker"));
@@ -2105,6 +2199,7 @@ mod path_tests {
         assert_eq!(app.queued.len(), 1);
         assert_eq!(app.notices.len(), 1);
         assert!(!app.is_running());
+        flush_session(&mut app).await;
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("diagnostic-marker"));
         assert!(raw.contains("context_full"));
@@ -2116,6 +2211,7 @@ mod path_tests {
             AgentEvent::Compacted(vec![Message::User("summary".into())]),
         );
         assert!(!app.context_blocked);
+        flush_session(&mut app).await;
         let (_, history, _) = Session::open(path.clone()).unwrap();
         assert!(matches!(&history[..], [Message::User(t)] if t == "summary"));
         assert!(
@@ -2123,6 +2219,7 @@ mod path_tests {
                 .unwrap()
                 .contains("approved task")
         );
+        app.writer.shutdown().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

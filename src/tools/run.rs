@@ -1,18 +1,19 @@
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 
 use super::jobs::Jobs;
 use futures::FutureExt;
-use futures::future::{self, BoxFuture};
+use futures::future::BoxFuture;
 
 use crate::domain::ports::{Tool, ToolSpec};
 
@@ -60,56 +61,94 @@ impl Tool for RunCommand {
     }
 
     fn run(&self, args: Value, root: &Path) -> BoxFuture<'static, Result<String>> {
-        future::ready(self.call(args, root)).boxed()
+        let jobs = Arc::clone(&self.jobs);
+        let root = root.to_path_buf();
+        async move {
+            let a: Args = super::parse(args)?;
+            if a.background {
+                let id = jobs.start(&a.command, &root)?;
+                return Ok(format!(
+                    "started job #{id}. Its result arrives as a new message when it exits. Do not wait or poll for it: continue with work that does not depend on it, or end your turn now."
+                ));
+            }
+            foreground(&a.command, root, TIMEOUT).await
+        }
+        .boxed()
     }
 }
 
-impl RunCommand {
-    fn call(&self, args: Value, root: &Path) -> Result<String> {
-        let a: Args = super::parse(args)?;
-        if a.background {
-            let id = self.jobs.start(&a.command, root)?;
-            return Ok(format!(
-                "started job #{id}. Its result arrives as a new message when it exits. Do not wait or poll for it: continue with work that does not depend on it, or end your turn now."
-            ));
+/// Dropping a cancelled tool future must stop descendants too, including when the shell
+/// has already exited but a descendant still owns its output pipe.
+struct Foreground {
+    child: tokio::process::Child,
+    group: Option<u32>,
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        if let Some(group) = self.group {
+            crate::process::kill_process_group(group);
+            let _ = self.child.start_kill();
         }
-        let mut child = shell(&a.command, root).spawn().context("spawning sh")?;
+    }
+}
 
-        // A background grandchild may keep the pipe open past a timeout kill, so the reader is
-        // not joined then.
-        let stdout = child.stdout.take().context("no stdout")?;
-        let (output, reader) = collect(stdout, usize::MAX);
-
-        let start = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                let _ = reader.join();
-                break Some(status);
+async fn foreground(command: &str, root: PathBuf, timeout: Duration) -> Result<String> {
+    let child = tokio::process::Command::from(shell(command, &root))
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawning sh")?;
+    let mut process = Foreground {
+        group: child.id(),
+        child,
+    };
+    let mut stdout = process.child.stdout.take().context("no stdout")?;
+    let mut bytes = Vec::new();
+    // Bound both waiting and draining: a descendant may hold stdout after the shell exits.
+    let status = tokio::time::timeout(timeout, async {
+        let read = async {
+            let mut buffer = [0; 8192];
+            loop {
+                let n = stdout.read(&mut buffer).await?;
+                if n == 0 {
+                    return Ok::<_, std::io::Error>(());
+                }
+                bytes.extend_from_slice(&buffer[..n]);
             }
-            if start.elapsed() > TIMEOUT {
-                crate::process::kill_group(&mut child);
-                let _ = child.wait();
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(50));
         };
+        let (status, ()) = tokio::try_join!(process.child.wait(), read)?;
+        Ok::<_, std::io::Error>(status)
+    })
+    .await;
 
-        let bytes = output.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let status = match status {
+        Ok(result) => {
+            let status = result.context("waiting for command output")?;
+            process.group = None;
+            Some(status)
+        }
+        Err(_) => None,
+    };
+    drop(process);
+
+    // Condensing and spilling large output performs CPU work and disk I/O.
+    tokio::task::spawn_blocking(move || {
         let text = String::from_utf8_lossy(&bytes);
         match status {
-            Some(s) if s.success() => Ok(format!("ok\n{}", success_output(&text, root))),
+            Some(s) if s.success() => Ok(format!("ok\n{}", success_output(&text, &root))),
             Some(s) => bail!(
                 "exit {}\n{}",
                 s.code().map_or("signal".into(), |c| c.to_string()),
-                condense(&text, root)
+                condense(&text, &root)
             ),
             None => bail!(
                 "timed out after {}s\n{}",
-                TIMEOUT.as_secs(),
-                condense(&text, root)
+                timeout.as_secs(),
+                condense(&text, &root)
             ),
         }
-    }
+    })
+    .await?
 }
 
 pub(super) fn shell(command: &str, root: &Path) -> Command {
@@ -223,6 +262,82 @@ fn clipped(lines: &[&str]) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("xarness-run-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelling_foreground_yields_and_stops_descendants_but_keeps_background_jobs() {
+        let root = temp_root("cancel");
+        let jobs = Arc::new(Jobs::default());
+        jobs.start("sleep 0.3; printf survived > background", &root)
+            .unwrap();
+        let tool = RunCommand {
+            jobs: Arc::clone(&jobs),
+        };
+        let command_root = root.clone();
+        let running = tokio::spawn(async move {
+            tool.run(json!({"command": "(sleep 0.3; printf leaked > foreground) & printf ready > ready; wait"}), &command_root).await
+        });
+        // With a blocking Tool::run this single-thread runtime cannot poll the timer.
+        let ready = tokio::time::timeout(Duration::from_secs(2), async {
+            while !root.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let still_running = !running.is_finished();
+        running.abort();
+        let cancelled = running.await.unwrap_err().is_cancelled();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let leaked = root.join("foreground").exists();
+        let survived = root.join("background").exists();
+        drop(jobs);
+        std::fs::remove_dir_all(root).unwrap();
+        ready.unwrap();
+        assert!(still_running && cancelled);
+        assert!(!leaked, "a cancelled foreground descendant kept running");
+        assert!(
+            survived,
+            "cancelling a foreground command stopped a background job"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn timeout_also_covers_stdout_held_by_a_descendant_after_shell_exit() {
+        let root = temp_root("held-stdout");
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            foreground(
+                "sleep 30 & printf partial",
+                root.clone(),
+                Duration::from_millis(80),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(result.to_string().contains("timed out"));
+        assert!(result.to_string().contains("partial"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_command_preserves_exit_status_and_merged_output() {
+        let root = temp_root("output");
+        let output = foreground("printf one; printf two >&2", root.clone(), TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(output, "ok\nonetwo\n");
+        let error = foreground("printf failure >&2; exit 7", root.clone(), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "exit 7\nfailure\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn commands_cannot_read_input_or_open_the_controlling_terminal() {
