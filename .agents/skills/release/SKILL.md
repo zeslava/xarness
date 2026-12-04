@@ -9,7 +9,9 @@ Argument (optional): `patch`, `minor`, `major` or an explicit `X.Y.Z`.
 
 Use the available shell execution tool (`run` in xarness, `exec_command` in Codex). If none is available, report that the release cannot be executed.
 
-An explicit release request authorizes the necessary commits, version bump, tag and push for the requested changes. Show the planned version and scope, then proceed without asking for the same approval again. A request only to prepare a release or edit this skill does not authorize publication. Ask only when a material choice, such as which unrelated changes to include, cannot be resolved from the conversation.
+Before creating, modifying or deleting task files, show the affected paths and proposed changes (preferably a diff), then wait for the user's explicit approval. Until approval, only read and analyze; do not edit files or run commands that can change task files. A request to commit or release does not by itself approve additional file edits. Approval covers only the presented changes; obtain fresh approval before expanding them. Reuse approval already given for the same changes.
+
+A request only to prepare a release or edit this skill does not authorize publication.
 
 1. Inspect the repository and release scope.
 
@@ -29,7 +31,7 @@ An explicit release request authorizes the necessary commits, version bump, tag 
 
    Use the requested argument; otherwise `feat:` among the release commits means minor, else patch. Consider all commits since the last release tag, including the change commit just created. Verify the proposed version is newer than the latest release, does not downgrade the package version and its tag does not already exist. An explicitly requested version already prepared in `Cargo.toml` can be used as-is. Show the version and the commits being released.
 
-   Bump only the `[package]` `version` in `Cargo.toml`. Run:
+   Show the proposed version changes in `Cargo.toml` and `Cargo.lock` and obtain explicit approval before applying them or running commands that update those files. Bump only the `[package]` `version` in `Cargo.toml`. Run:
    ```sh
    cargo fmt --all -- --check
    cargo clippy --all-targets -- -D warnings
