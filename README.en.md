@@ -231,7 +231,44 @@ In `headers_env`, specify the name of an environment variable containing the com
 - `"tools": ["tool_name"]` — expose only the listed server tools; all are available if omitted.
 - `"enabled": false` — disable the server.
 
-Servers connect in the background at startup. `/mcp` shows their status; tools are exposed to the model as `server__tool`.
+Servers connect in the background at startup. `/mcp` shows their status and the available tools with descriptions, grouped by server; tools are exposed to the model as `server__tool`, and only the allowed tools are shown when `tools` is set. `xarness mcp status` prints the same connection check from the command line.
+
+For an HTTP server with OAuth, add `"oauth": {}`. xarness discovers the authorization server from the MCP metadata, registers a client (if the server supports dynamic registration) and signs in through a browser with PKCE. For a pre-registered client, provide its parameters, for example:
+
+```json
+{
+  "mcp": {
+    "example": {
+      "url": "https://mcp.example.com/mcp",
+      "enabled": true,
+      "oauth": {
+        "client_id": "mcp",
+        "client_secret_file": "/absolute/path/to/client-secret",
+        "redirect_uri": "http://localhost:8123/callback",
+        "scopes": ["openid", "profile", "email"]
+      }
+    }
+  }
+}
+```
+
+`client_secret_file` contains only the client secret; alternatively set `client_secret_env` to the name of an environment variable. Public clients need no secret. The secret is read at login and stored with the session. `redirect_uri` must match an allowed redirect for the registered client; the default is `http://127.0.0.1:0/callback`, where a free port is chosen at login. The callback accepts HTTP on loopback only, while the MCP server URL itself must use HTTPS (HTTP is allowed on loopback).
+
+Run these before starting the TUI:
+
+```sh
+xarness mcp login example
+# Print the URL instead of opening a browser, e.g. over SSH:
+xarness mcp login example --no-browser
+# Check the connection and tool list for each server:
+xarness mcp status
+# Remove the local session:
+xarness mcp logout example
+```
+
+Login has five minutes to finish. After signing in, restart the TUI; `/mcp` shows the connection result. On ordinary runs and tool calls xarness reuses the saved session and refreshes tokens without opening a browser. If re-authentication is required, run `mcp login` again. Login and logout also work for a disabled server; the TUI needs `"enabled": true` to connect.
+
+Sessions are stored separately from the configuration and history, in the local data directory (`~/.local/share/xarness/mcp-oauth` on Linux; `XDG_DATA_HOME` is honored). On Unix new directories are `0700` and files `0600`. Changing the URL or `oauth` parameters requires a new login. Logout removes the local credentials but does not revoke the session on the server; open connections close when xarness exits.
 
 ### Language servers (LSP)
 
@@ -367,6 +404,8 @@ Sessions are saved automatically in `./.xarness/sessions/`. Saving and loading r
 xarness --continue
 # or xarness -c
 ```
+
+Command line: `xarness --help` lists all flags and subcommands (`xarness mcp --help` for `mcp`); `xarness --version` prints the version.
 
 History is sent intact: xarness never drops older turns or tool results to make room. Near the limit it shows the window size and output reserve. If the next request cannot fit, the turn stops and suggests `/compact` or `/clear`. `/clear` starts a new session and keeps the old log. Automatic compaction requires the `auto_compact` setting.
 

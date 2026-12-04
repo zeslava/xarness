@@ -301,12 +301,31 @@ pub struct McpServerConfig {
     /// Header name → environment variable holding its value, to keep secrets out of config.
     #[serde(default)]
     pub headers_env: BTreeMap<String, String>,
+    /// Browser OAuth for HTTP MCP servers; login is explicit, outside the TUI.
+    pub oauth: Option<McpOAuthConfig>,
     #[serde(default = "enabled")]
     pub enabled: bool,
     #[serde(default)]
     pub approval: McpApproval,
     /// Exact names of the server's tools to expose; absent = all.
     pub tools: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct McpOAuthConfig {
+    /// Omit for dynamic client registration.
+    pub client_id: Option<String>,
+    pub client_secret_env: Option<String>,
+    pub client_secret_file: Option<PathBuf>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// HTTP loopback callback; port 0 chooses an available port during login.
+    #[serde(default = "oauth_redirect_uri")]
+    pub redirect_uri: String,
+}
+
+fn oauth_redirect_uri() -> String {
+    "http://127.0.0.1:0/callback".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]

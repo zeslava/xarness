@@ -15,8 +15,10 @@ use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::Value;
 
-use crate::config::{McpApproval, McpServerConfig};
+use crate::config::{Config, McpApproval, McpServerConfig};
 use crate::domain::ports::{Tool, ToolSpec};
+
+pub mod oauth;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -44,9 +46,85 @@ pub async fn connect_all(servers: BTreeMap<String, McpServerConfig>, root: PathB
     futures::future::join_all(tasks).await
 }
 
+/// `xarness mcp …` subcommands.
+#[derive(clap::Subcommand)]
+pub enum McpCommand {
+    /// Connect to every enabled server and print their state.
+    Status,
+    /// Sign in to an HTTP server with browser OAuth.
+    Login {
+        /// Server name from the `mcp` config section.
+        server: String,
+        /// Print the URL instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Remove saved OAuth credentials.
+    Logout {
+        /// Server name from the `mcp` config section.
+        server: String,
+    },
+}
+
+pub async fn command(config: &Config, cmd: McpCommand, root: &Path) -> Result<()> {
+    match cmd {
+        McpCommand::Status => status(config, root).await,
+        McpCommand::Login { server, no_browser } => {
+            oauth::login_server(config, &server, !no_browser).await
+        }
+        McpCommand::Logout { server } => oauth::logout_server(config, &server).await,
+    }
+}
+
+/// Connects to every enabled server and prints each one's state, like the TUI's `/mcp`.
+pub async fn status(config: &Config, root: &Path) -> Result<()> {
+    if config.mcp.is_empty() {
+        println!("mcp: no servers configured");
+        return Ok(());
+    }
+    let results = connect_all(config.mcp.clone(), root.to_path_buf()).await;
+    if results.is_empty() {
+        println!("mcp: all servers disabled");
+        return Ok(());
+    }
+    let total = results.len();
+    let mut blocks = Vec::new();
+    let mut tools_total = 0;
+    let mut ok = 0;
+    for (name, res) in results {
+        match res {
+            Ok(tools) => {
+                ok += 1;
+                tools_total += tools.len();
+                let mut block = format!("mcp {name}: {} tools", tools.len());
+                for tool in &tools {
+                    let spec = tool.spec();
+                    block.push_str(&format!("\n  {}", spec.name));
+                    let description = spec.description.trim();
+                    if description.is_empty() {
+                        block.push_str("\n    (no description)");
+                    } else {
+                        for line in description.lines() {
+                            block.push_str(&format!("\n    {line}"));
+                        }
+                    }
+                }
+                blocks.push(block);
+            }
+            Err(e) => blocks.push(format!("mcp {name}: failed: {e:#}")),
+        }
+    }
+    println!("{}", blocks.join("\n\n"));
+    println!("mcp: {ok}/{total} · {tools_total} tools");
+    Ok(())
+}
+
 async fn connect(name: &str, cfg: &McpServerConfig, root: &Path) -> Result<Vec<Arc<dyn Tool>>> {
     let service = match (&cfg.command, &cfg.url) {
         (Some(command), None) => {
+            if cfg.oauth.is_some() {
+                bail!("OAuth requires an HTTP MCP server (`url`)");
+            }
             let mut cmd = tokio::process::Command::new(command);
             cmd.args(&cfg.args).envs(&cfg.env).current_dir(root);
             crate::process::detach_terminal(cmd.as_std_mut());
@@ -60,8 +138,23 @@ async fn connect(name: &str, cfg: &McpServerConfig, root: &Path) -> Result<Vec<A
         (None, Some(url)) => {
             let config = StreamableHttpClientTransportConfig::with_uri(url.as_str())
                 .custom_headers(headers(cfg)?);
-            ().serve(StreamableHttpClientTransport::from_config(config))
-                .await?
+            if cfg.oauth.is_some() {
+                let manager = oauth::manager(name, cfg).await.with_context(|| {
+                    format!("OAuth: run `xarness mcp login {name}` to sign in again if required")
+                })?;
+                let client =
+                    rmcp::transport::auth::AuthClient::new(reqwest::Client::new(), manager);
+                ().serve(StreamableHttpClientTransport::with_client(client, config))
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "OAuth: run `xarness mcp login {name}` if authorization is required"
+                        )
+                    })?
+            } else {
+                ().serve(StreamableHttpClientTransport::from_config(config))
+                    .await?
+            }
         }
         _ => bail!("set exactly one of `command` or `url`"),
     };
@@ -93,7 +186,7 @@ async fn connect(name: &str, cfg: &McpServerConfig, root: &Path) -> Result<Vec<A
         .collect())
 }
 
-fn headers(cfg: &McpServerConfig) -> Result<HashMap<HeaderName, HeaderValue>> {
+pub(crate) fn headers(cfg: &McpServerConfig) -> Result<HashMap<HeaderName, HeaderValue>> {
     let from_env = cfg.headers_env.iter().map(|(k, var)| {
         std::env::var(var)
             .map(|v| (k, v))
