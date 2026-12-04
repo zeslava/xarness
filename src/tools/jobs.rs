@@ -82,6 +82,14 @@ impl Job {
 }
 
 impl Jobs {
+    /// The watcher refreshes exit statuses even while the agent is idle.
+    pub fn running_count(&self) -> usize {
+        self.lock()
+            .iter()
+            .filter(|job| job.status.is_none())
+            .count()
+    }
+
     pub fn notify(&self, tx: UnboundedSender<String>) {
         *self.notify.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }

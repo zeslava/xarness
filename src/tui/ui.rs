@@ -115,10 +115,7 @@ pub fn draw(f: &mut Frame, app: &mut App, now: Instant) {
     if let Some(sel) = app.selection {
         highlight(f.buffer_mut(), log_area, offset, sel);
     }
-    // A pending approval has the panel as its indicator.
-    if app.is_running() && app.approval().is_none() {
-        f.render_widget(live_line(app, now), live_area);
-    }
+    f.render_widget(live_line(app, now), live_area);
     if let Some(flash) = app.flash() {
         let color = match flash.kind {
             FlashKind::Info => Color::DarkGray,
@@ -494,8 +491,35 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
 }
 
 fn live_line(app: &App, now: Instant) -> Line<'static> {
-    let (phase, started) = &app.phase;
-    let (label, time) = match phase {
+    // A pending approval has the panel as its foreground indicator.
+    let foreground = app.is_running() && app.approval().is_none();
+    let jobs = app.running_jobs();
+    if !foreground && jobs == 0 {
+        return Line::default();
+    }
+    let icon = SPINNER[spinner_frame(app.animation_started, now)];
+    let style = Style::new().fg(Color::Magenta).bold();
+    let mut spans = vec![Span::styled(format!("{icon} "), style)];
+    if foreground {
+        let (label, time) = phase_label(&app.phase, now);
+        spans.push(Span::styled(format!("{label} "), style));
+        spans.push(Span::styled(time, Style::new().dim()));
+    }
+    if jobs > 0 {
+        if foreground {
+            spans.push(Span::styled(" · ", Style::new().dim()));
+        }
+        let suffix = if jobs == 1 { "" } else { "s" };
+        spans.push(Span::styled(
+            format!("{jobs} background job{suffix} running"),
+            style,
+        ));
+    }
+    Line::from(spans)
+}
+
+fn phase_label((phase, started): &(Phase, Instant), now: Instant) -> (String, String) {
+    match phase {
         Phase::Waiting => ("waiting".to_string(), elapsed(*started, now)),
         Phase::Thinking => ("thinking".to_string(), elapsed(*started, now)),
         Phase::Writing => ("writing".to_string(), elapsed(*started, now)),
@@ -505,15 +529,7 @@ fn live_line(app: &App, now: Instant) -> Line<'static> {
             Some(left) => (reason.clone(), format!("retry in {}s", left.as_secs() + 1)),
             None => ("waiting".to_string(), elapsed(*until, now)),
         },
-    };
-    let icon = SPINNER[spinner_frame(app.animation_started, now)];
-    Line::from(vec![
-        Span::styled(
-            format!("{icon} {label} "),
-            Style::new().fg(Color::Magenta).bold(),
-        ),
-        Span::styled(time, Style::new().dim()),
-    ])
+    }
 }
 
 fn spinner_frame(started: Instant, now: Instant) -> usize {

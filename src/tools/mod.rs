@@ -127,6 +127,10 @@ impl ToolRegistry {
         self.jobs.notify(tx);
     }
 
+    pub fn running_jobs(&self) -> usize {
+        self.jobs.running_count()
+    }
+
     pub fn add_mcp(&self, tools: Vec<Arc<dyn Tool>>) {
         self.mcp
             .write()

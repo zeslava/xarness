@@ -1098,7 +1098,11 @@ impl App {
     }
 
     pub fn has_background(&self) -> bool {
-        !self.background_runs.is_empty()
+        !self.background_runs.is_empty() || self.running_jobs() > 0
+    }
+
+    pub fn running_jobs(&self) -> usize {
+        self.tools.running_jobs()
     }
 
     pub fn on_background(&mut self, ev: BackgroundEvent) {
