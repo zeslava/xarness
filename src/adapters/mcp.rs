@@ -175,6 +175,7 @@ async fn connect(name: &str, cfg: &McpServerConfig, root: &Path) -> Result<Vec<A
                 .unwrap_or(false);
             Arc::new(McpTool {
                 service: Arc::clone(&service),
+                server: name.to_string(),
                 name: tool_name(name, &t.name),
                 remote: t.name.to_string(),
                 description: t.description.as_deref().unwrap_or_default().to_string(),
@@ -232,6 +233,7 @@ fn needs_approval(policy: McpApproval, mutating: bool) -> bool {
 struct McpTool {
     /// Shared by all tools of a server; the connection closes when the last one is dropped.
     service: Arc<Service>,
+    server: String,
     name: String,
     remote: String,
     description: String,
@@ -241,6 +243,10 @@ struct McpTool {
 }
 
 impl Tool for McpTool {
+    fn mcp_address(&self) -> Option<(&str, &str)> {
+        Some((&self.server, &self.remote))
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.name.clone(),

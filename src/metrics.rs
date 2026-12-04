@@ -60,6 +60,8 @@ struct ModelStats {
     compacts: usize,
     prompt: u64,
     cached: u64,
+    cache_prompt: u64,
+    cache_samples: usize,
     completion: u64,
     first_token_ms: u64,
     timed: usize,
@@ -87,7 +89,13 @@ pub fn summary(reqs: &[Request]) -> String {
         m.requests += 1;
         m.compacts += r.compact as usize;
         m.prompt += r.prompt_tokens.unwrap_or(0) as u64;
-        m.cached += r.cached_tokens.unwrap_or(0) as u64;
+        if let (Some(cached), Some(prompt)) = (r.cached_tokens, r.prompt_tokens)
+            && prompt > 0
+        {
+            m.cached += cached as u64;
+            m.cache_prompt += prompt as u64;
+            m.cache_samples += 1;
+        }
         m.completion += r.completion_tokens.unwrap_or(0) as u64;
         if let Some(t) = r.first_token_ms {
             m.first_token_ms += t;
@@ -114,11 +122,22 @@ pub fn summary(reqs: &[Request]) -> String {
             0 => String::new(),
             n => format!(" ({n} compact)"),
         };
+        let cache = if m.cache_samples == 0 {
+            "cached unknown".into()
+        } else if m.cache_samples == m.requests {
+            format!("cached {}%", percent(m.cached, m.cache_prompt))
+        } else {
+            format!(
+                "cached {}% on {}/{} requests",
+                percent(m.cached, m.cache_prompt),
+                m.cache_samples,
+                m.requests
+            )
+        };
         let mut line = format!(
-            "{model}: {} requests{compacts}, prompt {} (cached {}%), completion {}",
+            "{model}: {} requests{compacts}, prompt {} ({cache}), completion {}",
             m.requests,
             k(m.prompt as usize),
-            percent(m.cached, m.prompt),
             k(m.completion as usize),
         );
         if m.timed > 0 {
@@ -197,5 +216,54 @@ pub fn k(n: usize) -> String {
         n.to_string()
     } else {
         format!("{:.1}k", n as f64 / 1000.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(prompt: Option<u32>, cached: Option<u32>) -> Request {
+        Request {
+            model: "test".into(),
+            prompt_tokens: prompt,
+            cached_tokens: cached,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cache_unknown_is_distinct_from_reported_zero() {
+        for r in [
+            request(Some(100), None),
+            request(None, Some(0)),
+            request(Some(0), Some(0)),
+        ] {
+            let out = summary(&[r]);
+            assert!(out.contains("cached unknown"), "{out}");
+            assert!(!out.contains("cached 0%"));
+        }
+        assert!(summary(&[request(Some(100), Some(0))]).contains("cached 0%"));
+    }
+
+    #[test]
+    fn cache_percentage_is_weighted_by_reported_prompt_tokens() {
+        let out = summary(&[request(Some(100), Some(80)), request(Some(300), Some(120))]);
+        assert!(out.contains("cached 50%"), "{out}");
+        assert!(!out.contains("on 2/2"));
+    }
+
+    #[test]
+    fn partial_cache_reporting_uses_only_known_requests_and_shows_coverage() {
+        let out = summary(&[request(Some(100), Some(80)), request(Some(900), None)]);
+        assert!(
+            out.contains("prompt 1.0k (cached 80% on 1/2 requests)"),
+            "{out}"
+        );
+        let mut other = request(Some(100), None);
+        other.model = "other".into();
+        let out = summary(&[request(Some(100), Some(80)), other]);
+        assert!(out.contains("test: 1 requests, prompt 100 (cached 80%)"));
+        assert!(out.contains("other: 1 requests, prompt 100 (cached unknown)"));
     }
 }

@@ -44,8 +44,6 @@ impl Names {
     }
 }
 
-const MAX_LINES: usize = 400;
-const MAX_LINE_CHARS: usize = 500;
 const MAX_NAMES_LISTED: usize = 100;
 const SMALL_FILE_LINES: usize = 150;
 
@@ -102,13 +100,7 @@ impl ReadSymbol {
             // An outline of a small file is about as long as the file and costs another round trip.
             None if src.lines().count() <= SMALL_FILE_LINES => Ok(numbered(&src)),
             None => Ok(outline(&defs)),
-            Some(names) => source(
-                &src,
-                &defs,
-                &names.queries(),
-                &a.path,
-                &mut MAX_LINES.clone(),
-            ),
+            Some(names) => source(&src, &defs, &names.queries(), &a.path),
         }
     }
 }
@@ -117,7 +109,6 @@ fn search_dir(dir: &Path, root: &Path, queries: &[&str], dir_arg: &str) -> Resul
     let langs = repomap::languages();
     let mut ctx = TagsContext::new();
     let mut out = String::new();
-    let mut budget = MAX_LINES;
     let mut seen: Vec<&str> = Vec::new();
     let files = WalkBuilder::new(dir)
         .sort_by_file_name(|a, b| a.cmp(b))
@@ -145,10 +136,7 @@ fn search_dir(dir: &Path, root: &Path, queries: &[&str], dir_arg: &str) -> Resul
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&source(&src, &defs, &hits, &path, &mut budget)?);
-        if budget == 0 {
-            return Ok(out);
-        }
+        out.push_str(&source(&src, &defs, &hits, &path)?);
     }
     let missing: Vec<String> = queries
         .iter()
@@ -170,7 +158,7 @@ fn search_dir(dir: &Path, root: &Path, queries: &[&str], dir_arg: &str) -> Resul
 fn numbered(src: &str) -> String {
     src.lines()
         .enumerate()
-        .map(|(i, l)| format!("{:>5}\t{}\n", i + 1, super::clip(l, MAX_LINE_CHARS)))
+        .map(|(i, l)| format!("{:>5}\t{l}\n", i + 1))
         .collect()
 }
 
@@ -186,13 +174,7 @@ fn outline(defs: &[Def]) -> String {
         .collect()
 }
 
-fn source(
-    src: &str,
-    defs: &[Def],
-    queries: &[&str],
-    path: &str,
-    budget: &mut usize,
-) -> Result<String> {
+fn source(src: &str, defs: &[Def], queries: &[&str], path: &str) -> Result<String> {
     let mut found: Vec<&Def> = Vec::new();
     let mut missing: Vec<&str> = Vec::new();
     for &query in queries {
@@ -266,15 +248,8 @@ fn source(
         names.dedup();
         out.push_str(&format!("{path}:{start}-{end} [{}]\n", names.join(", ")));
         for n in start..=end {
-            if *budget == 0 {
-                out.push_str(&format!(
-                    "[truncated; use read_file on {path} with offset={n} to continue]\n"
-                ));
-                return Ok(out);
-            }
             let line = lines.get(n - 1).copied().unwrap_or("");
-            out.push_str(&format!("{n:>5}\t{}\n", super::clip(line, MAX_LINE_CHARS)));
-            *budget -= 1;
+            out.push_str(&format!("{n:>5}\t{line}\n"));
         }
     }
     if let Some(note) = not_found {
@@ -310,6 +285,50 @@ mod tests {
     }
 
     #[test]
+    fn long_source_lines_remain_verbatim_in_definitions_and_small_files() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        let src = format!(
+            "fn long() -> &'static str {{ \"{}END\" }}\n",
+            "я🦀".repeat(400)
+        );
+        root.file("long.rs", &src);
+        let tool = ReadSymbol;
+        let expected = format!("    1\t{src}");
+        for args in [
+            json!({"path":"long.rs", "name":"long"}),
+            json!({"path":"long.rs"}),
+            json!({"path":".", "name":"long"}),
+        ] {
+            let out = tool.call(args, &root.0).unwrap();
+            assert!(out.ends_with(&expected), "{out}");
+        }
+    }
+
+    #[test]
+    fn large_definitions_and_directory_matches_are_not_limited_to_400_lines() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        let src = format!(
+            "fn large() {{\n{}    done();\n}}\n",
+            "    step();\n".repeat(450)
+        );
+        root.file("a.rs", &src);
+        root.file("b.rs", &src);
+        let tool = ReadSymbol;
+        let file = tool
+            .call(json!({"path":"a.rs", "name":"large"}), &root.0)
+            .unwrap();
+        assert_eq!(file.lines().filter(|l| l.contains('\t')).count(), 453);
+        assert!(file.ends_with("  452\t    done();\n  453\t}\n"));
+        let directory = tool
+            .call(json!({"path":".", "name":["large", "missing"]}), &root.0)
+            .unwrap();
+        assert!(directory.starts_with(&file));
+        assert!(directory.contains("b.rs:1-453 [large]"));
+        assert_eq!(directory.matches("done();").count(), 2);
+        assert!(directory.contains("[no definition `missing` under .]"));
+    }
+
+    #[test]
     fn svelte_reads_named_bodies_and_directory_search_without_template_or_css() {
         let root = crate::adapters::lsp::tests::Workspace::new();
         let src = "<script lang=ts>\n// Сохранить название\nconst save = async (name: string) => {\n  return name.trim();\n};\n</script>\n<h1>Keep template out of the result</h1>\n<style>\n".to_string()
@@ -334,7 +353,7 @@ mod tests {
 
     #[test]
     fn qualified_name_picks_impl() {
-        let out = source(SRC, &defs(), &["A::new"], "x.rs", &mut MAX_LINES.clone()).unwrap();
+        let out = source(SRC, &defs(), &["A::new"], "x.rs").unwrap();
         assert_eq!(
             out,
             "x.rs:4-7 [A::new]\n    4\t    /// Makes one.\n    5\t    pub fn new() -> Self {\n    6\t        A\n    7\t    }\n"
@@ -343,16 +362,15 @@ mod tests {
 
     #[test]
     fn bare_name_returns_all_matches() {
-        let out = source(SRC, &defs(), &["new"], "x.rs", &mut MAX_LINES.clone()).unwrap();
+        let out = source(SRC, &defs(), &["new"], "x.rs").unwrap();
         assert!(out.contains("   11\t    fn new() {}"));
         assert!(out.contains("    5\t"));
     }
 
     #[test]
-    fn overlapping_definitions_use_the_budget_once() {
-        let expected = source(SRC, &defs(), &["A"], "x.rs", &mut 7).unwrap();
-        let mut budget = 7;
-        let out = source(SRC, &defs(), &["A::new", "A", "nope"], "x.rs", &mut budget).unwrap();
+    fn overlapping_definitions_are_returned_once() {
+        let expected = source(SRC, &defs(), &["A"], "x.rs").unwrap();
+        let out = source(SRC, &defs(), &["A::new", "A", "nope"], "x.rs").unwrap();
         let code = |s: &str| {
             s.lines()
                 .filter(|line| line.contains('\t'))
@@ -365,13 +383,12 @@ mod tests {
         assert_eq!(out.matches("pub fn new()").count(), 1);
         assert!(out.contains("[no definition `nope` in x.rs"));
         assert!(!out.contains("truncated"));
-        assert_eq!(budget, 0);
     }
 
     #[test]
     fn repeated_and_equivalent_queries_are_not_missing() {
-        let expected = source(SRC, &defs(), &["A::new"], "x.rs", &mut 4).unwrap();
-        let out = source(SRC, &defs(), &["A::new", "A.new", "A::new"], "x.rs", &mut 4).unwrap();
+        let expected = source(SRC, &defs(), &["A::new"], "x.rs").unwrap();
+        let out = source(SRC, &defs(), &["A::new", "A.new", "A::new"], "x.rs").unwrap();
         assert_eq!(out, expected);
     }
 
@@ -421,7 +438,7 @@ mod tests {
             assert!(matches(d, &wanted.replace('.', "::")));
             assert!(!matches(d, other));
             assert!(!matches(d, &format!("wrong.{wanted}")));
-            let out = source(src, &defs, &[wanted], path, &mut MAX_LINES.clone()).unwrap();
+            let out = source(src, &defs, &[wanted], path).unwrap();
             assert!(out.contains(&format!("[{wanted}]")), "{out}");
             assert!(out.contains("left()"), "{out}");
             assert!(!out.contains("right()"), "{out}");
@@ -441,7 +458,7 @@ mod tests {
 
     #[test]
     fn missing_name_lists_defined() {
-        let err = source(SRC, &defs(), &["nope"], "x.rs", &mut MAX_LINES.clone()).unwrap_err();
+        let err = source(SRC, &defs(), &["nope"], "x.rs").unwrap_err();
         assert!(
             err.to_string()
                 .contains("defined there: A, A::new, B, B::new")
@@ -451,14 +468,7 @@ mod tests {
     #[test]
     fn several_names_with_partial_miss() {
         let names: Names = serde_json::from_value(json!("A, nope")).unwrap();
-        let out = source(
-            SRC,
-            &defs(),
-            &names.queries(),
-            "x.rs",
-            &mut MAX_LINES.clone(),
-        )
-        .unwrap();
+        let out = source(SRC, &defs(), &names.queries(), "x.rs").unwrap();
         assert!(out.starts_with("x.rs:1-1 [A]\n    1\tstruct A;\n"));
         assert!(out.contains("[no definition `nope` in x.rs"));
         let names: Names = serde_json::from_value(json!(["A", "B::new"])).unwrap();

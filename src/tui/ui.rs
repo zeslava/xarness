@@ -790,6 +790,24 @@ fn tool_summary(name: &str, arguments: &str) -> String {
             (Some(skill), None) => skill.to_string(),
             _ => fallback(),
         },
+        ("mcp", _) => {
+            let target = match (str_arg("server"), str_arg("tool")) {
+                (Some(server), Some(tool)) => format!("{server}/{tool}"),
+                (Some(server), None) => server.into(),
+                _ => "all tools".into(),
+            };
+            match str_arg("action") {
+                Some("help") => format!("help {target}"),
+                Some("call") => match v.get("arguments") {
+                    Some(args) => format!(
+                        "call {target}: {}",
+                        argument_value(args).replace('\n', NEWLINE_MARK)
+                    ),
+                    None => format!("call {target}"),
+                },
+                _ => fallback(),
+            }
+        }
         (n, _) if n.contains("__") => match v.as_object() {
             Some(args) if args.len() == 1 => argument_value(args.values().next().unwrap())
                 .trim()

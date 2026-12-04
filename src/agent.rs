@@ -633,7 +633,8 @@ async fn run_calls(
 /// Whether `c` repeats a read-only call made earlier in this turn, with no mutating call since.
 /// Small models loop on such calls although the earlier result is still in context.
 fn repeated(r: &Run, earlier: &[ToolCall], c: &ToolCall) -> bool {
-    let changes = |p: &ToolCall| p.name == subagents::TOOL || r.tools.is_mutating(&p.name);
+    let changes =
+        |p: &ToolCall| p.name == subagents::TOOL || r.tools.call_is_mutating(&p.name, &p.arguments);
     if changes(c) {
         return false;
     }
@@ -681,6 +682,7 @@ fn finish(
     let output = match name {
         SKILL_TOOL if !is_error => output,
         "read_file" if !is_error => cap_read(output, cap, r.tools.root()),
+        "read_symbol" if !is_error => cap_symbol(output, cap, r.tools.root()),
         _ => cap_output(output, cap, r.tools.root()),
     };
     if original_bytes > cap && (name != SKILL_TOOL || is_error) {
@@ -723,11 +725,15 @@ async fn call_tool(r: &Run, c: &ToolCall, sink: &Sink) -> anyhow::Result<String>
     {
         bail!("subagents cannot start background jobs; run the command without `background`");
     }
-    let answer = if r.tools.needs_approval(r.access, &c.name, &c.arguments) {
+    let allow = r.sub.as_ref().and_then(|s| s.tools.as_deref());
+    let (name, arguments) = r
+        .tools
+        .resolve_call(r.access, allow, &c.name, &c.arguments)?;
+    let answer = if r.tools.needs_approval(r.access, &name, &arguments) {
         let (reply, answer) = oneshot::channel();
         sink(AgentEvent::Approve {
-            name: c.name.clone(),
-            arguments: c.arguments.clone(),
+            name: name.clone(),
+            arguments: arguments.clone(),
             agent: None,
             reply,
         });
@@ -735,10 +741,9 @@ async fn call_tool(r: &Run, c: &ToolCall, sink: &Sink) -> anyhow::Result<String>
     } else {
         Answer::Yes
     };
-    let allow = r.sub.as_ref().and_then(|s| s.tools.as_deref());
     match answer {
-        Answer::Yes => r.tools.run(r.access, allow, &c.name, &c.arguments).await,
-        Answer::No(reason) if r.access == Access::Plan && r.tools.is_mutating(&c.name) => {
+        Answer::Yes => r.tools.run(r.access, allow, &name, &arguments).await,
+        Answer::No(reason) if r.access == Access::Plan && r.tools.is_mutating(&name) => {
             Err(PlanDeclined(reason).into())
         }
         Answer::No(None) => Err(anyhow!("the user declined this call")),
@@ -1401,6 +1406,16 @@ fn cap_read(s: String, cap: usize, root: &Path) -> String {
         shown.lines().next().and_then(line_no),
         shown.lines().last().and_then(line_no),
     ) {
+        // All source lines fit, but the continuation footer did not. Keep its column:
+        // advancing to the next line here would skip the rest of a partial long line.
+        (Some(_), Some(_)) if s[end..].starts_with("[showing lines ") => format!(
+            "{shown}{}",
+            s[end..].replacen(
+                "[showing lines ",
+                "[output limit reached; showing lines ",
+                1
+            )
+        ),
         (Some(first), Some(last)) => format!(
             "{shown}[showing lines {first}–{last}, output limit reached; use offset={} to \
              continue]\n",
@@ -1408,6 +1423,36 @@ fn cap_read(s: String, cap: usize, root: &Path) -> String {
         ),
         _ => cap_output(s, cap, root),
     }
+}
+
+/// Keep symbol results sequential, including outlines and definitions from multiple files.
+/// Continue in the saved result so later definitions and missing-name notices remain available.
+fn cap_symbol(s: String, cap: usize, root: &Path) -> String {
+    if s.len() <= cap {
+        return s;
+    }
+    let mut end = cap;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let end = s[..end].rfind('\n').map_or(0, |i| i + 1);
+    let shown = &s[..end];
+    let continuation = match tools::spill(root, &s) {
+        Some(path) => {
+            let path = root.join(path);
+            format!(
+                "full output saved to {}; use read_file with path={} and offset={} to continue",
+                path.display(),
+                serde_json::json!(path),
+                shown.lines().count() + 1
+            )
+        }
+        None => {
+            "could not save full output; request fewer definitions or use read_file on the source"
+                .into()
+        }
+    };
+    format!("{shown}[partial read_symbol result, output limit reached; {continuation}]\n")
 }
 
 const SUBAGENT_NOTE: &str = "You are a subagent: the task comes from another agent, not from the \
@@ -1595,6 +1640,89 @@ mod tests {
             sub: None,
             background: None,
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_help_never_asks_and_calls_approve_the_selected_tool_with_plan_policy() {
+        use crate::domain::ports::{Tool, ToolSpec};
+
+        struct Remote(bool);
+        impl Tool for Remote {
+            fn mcp_address(&self) -> Option<(&str, &str)> {
+                Some(("docs", if self.0 { "write" } else { "read" }))
+            }
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: if self.0 { "docs__write" } else { "docs__read" }.into(),
+                    description: "Documentation tool.".into(),
+                    parameters: serde_json::json!({"type":"object"}),
+                }
+            }
+            fn mutating(&self) -> bool {
+                self.0
+            }
+            fn needs_approval(&self, _: &Value) -> bool {
+                true
+            }
+            fn run(&self, args: Value, _: &Path) -> BoxFuture<'static, anyhow::Result<String>> {
+                futures::future::ready(Ok(args.to_string())).boxed()
+            }
+        }
+
+        let mut run = test_run(Arc::new(RecordingProvider::default()), 40_000);
+        run.tools
+            .add_mcp(vec![Arc::new(Remote(false)), Arc::new(Remote(true))]);
+        let approvals = Arc::new(Mutex::new(Vec::new()));
+        let recorded = approvals.clone();
+        let sink: Sink = Arc::new(move |event| {
+            if let AgentEvent::Approve {
+                name,
+                arguments,
+                reply,
+                ..
+            } = event
+            {
+                recorded.lock().unwrap().push((name.clone(), arguments));
+                let answer = if name == "docs__write" {
+                    Answer::No(Some("plan only".into()))
+                } else {
+                    Answer::Yes
+                };
+                let _ = reply.send(answer);
+            }
+        });
+        let call = |args: Value| ToolCall {
+            id: "mcp-call".into(),
+            name: "mcp".into(),
+            arguments: args.to_string(),
+        };
+        let help = call(serde_json::json!({"action":"help","server":"docs","tool":"read"}));
+        for access in [Access::Full, Access::Plan, Access::ReadOnly] {
+            run.access = access;
+            let out = call_tool(&run, &help, &sink).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["tool"], "read");
+        }
+        assert!(approvals.lock().unwrap().is_empty());
+        let read = call(
+            serde_json::json!({"action":"call","server":"docs","tool":"read","arguments":{"query":"topic"}}),
+        );
+        assert_eq!(
+            call_tool(&run, &read, &sink).await.unwrap(),
+            r#"{"query":"topic"}"#
+        );
+        assert_eq!(
+            *approvals.lock().unwrap(),
+            vec![("docs__read".into(), r#"{"query":"topic"}"#.into())]
+        );
+        run.access = Access::Plan;
+        let write = call(
+            serde_json::json!({"action":"call","server":"docs","tool":"write","arguments":{"query":"changed"}}),
+        );
+        let error = call_tool(&run, &write, &sink).await.unwrap_err();
+        assert!(error.is::<PlanDeclined>());
+        assert_eq!(approvals.lock().unwrap().last().unwrap().0, "docs__write");
+        assert!(repeated(&run, std::slice::from_ref(&help), &help));
+        assert!(!repeated(&run, &[help.clone(), write], &help));
     }
 
     #[tokio::test]
@@ -2060,5 +2188,106 @@ mod tests {
             n + 1
         )));
         assert!(out.len() <= 600 + 100);
+    }
+
+    #[tokio::test]
+    async fn spilled_symbol_long_lines_can_be_read_in_full_using_the_continuations() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        let src = format!(
+            "fn long() {{ let text = \"{}END\"; }}\n",
+            "я🦀".repeat(3000)
+        );
+        root.file("long.rs", &src);
+        let tools = ToolRegistry::new(root.0.clone(), Arc::new(crate::skills::Skills::default()));
+        let original = tools
+            .run(
+                Access::Full,
+                None,
+                "read_symbol",
+                r#"{"path":"long.rs","name":"long"}"#,
+            )
+            .await
+            .unwrap();
+        let limited = cap_symbol(original.clone(), 4000, &root.0);
+        let args = limited.split_once("use read_file with path=").unwrap().1;
+        let (path, rest) = args.split_once(" and offset=").unwrap();
+        let path: String = serde_json::from_str(path).unwrap();
+        let offset: usize = rest.split_whitespace().next().unwrap().parse().unwrap();
+        assert_eq!(offset, 2);
+        let continuation = regex::Regex::new(r"offset=(\d+)(?: column=(\d+))?").unwrap();
+        let mut column = 1;
+        let mut restored = String::new();
+        loop {
+            let args =
+                serde_json::json!({"path":path, "offset":offset, "column":column}).to_string();
+            let out = tools
+                .run(Access::Full, None, "read_file", &args)
+                .await
+                .unwrap();
+            // Force the common limiter to cut just before the continuation footer.
+            let first_line_end = out.find('\n').unwrap() + 1;
+            let out = cap_read(out, first_line_end, &root.0);
+            let (_, text) = out.lines().next().unwrap().split_once('\t').unwrap();
+            restored.push_str(text);
+            let Some(next) = continuation.captures(&out) else {
+                break;
+            };
+            assert_eq!(next[1].parse::<usize>().unwrap(), offset);
+            let next_column = next[2].parse::<usize>().unwrap();
+            assert!(next_column > column);
+            column = next_column;
+        }
+        assert_eq!(restored, format!("    1\t{}", src.trim_end()));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn symbol_results_keep_only_the_head_and_can_continue_without_losing_matches() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        let mut run = test_run(Arc::new(RecordingProvider::default()), 40_000);
+        run.tools = Arc::new(ToolRegistry::new(
+            root.0.clone(),
+            Arc::new(crate::skills::Skills::default()),
+        ));
+        let sink: Sink = Arc::new(|_| {});
+        let numbered: String = (10..100).map(|n| format!("{n:>5}\tстрока {n}\n")).collect();
+        let results = [
+            format!(
+                "a.rs:10-99 [a]\n{numbered}\nb.rs:1-1 [b]\n    1\tfn b() {{}}\n\n[no definition `missing` under .]\n"
+            ),
+            (1..100).map(|n| format!("{n}-{n} fn f{n}()\n")).collect(),
+            numbered,
+            "я".repeat(500),
+        ];
+        for original in results {
+            let (whole, error) = finish(
+                &run,
+                "read_symbol",
+                Ok(original.clone()),
+                original.len(),
+                &sink,
+            );
+            assert!(!error);
+            assert_eq!(whole, original);
+            for cap in [0, 1, 200, original.len() - 1] {
+                let (out, error) = finish(&run, "read_symbol", Ok(original.clone()), cap, &sink);
+                assert!(!error);
+                let (prefix, note) = out.split_once("[partial read_symbol result,").unwrap();
+                assert!(original.starts_with(prefix));
+                assert!(prefix.len() <= cap);
+                assert!(prefix.is_empty() || prefix.ends_with('\n'));
+                assert!(note.contains("output limit reached"));
+                let args = note.split_once("use read_file with path=").unwrap().1;
+                let (path, rest) = args.split_once(" and offset=").unwrap();
+                let path: String = serde_json::from_str(path).unwrap();
+                assert!(Path::new(&path).is_absolute());
+                let saved = std::fs::read_to_string(path).unwrap();
+                assert_eq!(saved, original);
+                let offset: usize = rest.split_whitespace().next().unwrap().parse().unwrap();
+                assert_eq!(offset, prefix.lines().count() + 1);
+                let remaining: String = saved.split_inclusive('\n').skip(offset - 1).collect();
+                assert_eq!(format!("{prefix}{remaining}"), original);
+            }
+        }
     }
 }

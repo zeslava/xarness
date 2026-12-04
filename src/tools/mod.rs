@@ -3,6 +3,7 @@ mod grep;
 mod jobs;
 mod ls;
 mod lsp;
+mod mcp;
 mod read;
 mod run;
 mod skill;
@@ -157,10 +158,14 @@ impl ToolRegistry {
     }
 
     pub fn specs(&self, access: Access, allow: Option<&[String]>) -> Vec<ToolSpec> {
-        self.available(access, allow)
+        let mut specs: Vec<_> = self
+            .available(access, allow)
             .iter()
+            .filter(|t| t.mcp_address().is_none())
             .map(|t| t.spec())
-            .collect()
+            .collect();
+        specs.extend(self.mcp_spec(access, allow));
+        specs
     }
 
     /// Unknown tools count as mutating.
@@ -173,10 +178,17 @@ impl ToolRegistry {
     /// directory, and a mutating tool asks unless access is full (only MCP tools are offered
     /// to a read-only run).
     pub fn needs_approval(&self, access: Access, name: &str, arguments: &str) -> bool {
+        let Ok((name, arguments)) = self.resolve_call(access, None, name, arguments) else {
+            return false;
+        };
+        if name == "mcp" {
+            return false; // Local help never requires approval.
+        }
+        let name = name.as_str();
         let Some(tool) = self.find(Access::Full, None, name) else {
             return false;
         };
-        let args = serde_json::from_str::<Value>(arguments).unwrap_or(Value::Null);
+        let args = serde_json::from_str::<Value>(&arguments).unwrap_or(Value::Null);
         tool.needs_approval(&args)
             || (access != Access::Full && tool.mutating())
             || (PATH_TOOLS.contains(&name)
@@ -193,6 +205,11 @@ impl ToolRegistry {
         name: &str,
         arguments: &str,
     ) -> Result<String> {
+        let (name, arguments) = self.resolve_call(access, allow, name, arguments)?;
+        if name == "mcp" {
+            return self.mcp_help(access, allow, &arguments);
+        }
+        let name = name.as_str();
         let tool = self.find(access, allow, name).ok_or_else(|| match allow {
             Some(_) if self.find(access, None, name).is_some() => {
                 anyhow!("tool `{name}` is not available to this agent")
@@ -205,7 +222,7 @@ impl ToolRegistry {
         let args: Value = if arguments.trim().is_empty() {
             Value::Object(Default::default())
         } else {
-            serde_json::from_str(arguments).map_err(|e| anyhow!("invalid arguments: {e}"))?
+            serde_json::from_str(&arguments).map_err(|e| anyhow!("invalid arguments: {e}"))?
         };
         tool.run(args, &self.root).await
     }

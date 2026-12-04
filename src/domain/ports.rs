@@ -75,6 +75,10 @@ pub trait LlmProvider: Send + Sync {
 
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+    /// MCP address before adapting the name for a provider's function namespace.
+    fn mcp_address(&self) -> Option<(&str, &str)> {
+        None
+    }
     /// Tools that change the filesystem: hidden from read-only runs, asked about in `/plan` turns.
     fn mutating(&self) -> bool;
     /// Whether this call waits for the user's approval in the TUI.
