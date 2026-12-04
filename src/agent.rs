@@ -1461,6 +1461,17 @@ fn system_prompt(
          question, answer from it without tool calls; read or search only for details it does not \
          cover, instead of guessing. Stop calling tools as soon as you can answer. Before building \
          on an assumption, state it in one sentence and verify it with a tool.\n\
+         For semantic navigation to a symbol's definition, prefer the available LSP tool \
+         (goto_definition); use the position of a usage to navigate to an imported symbol. \
+         External results give locations only: read the \
+         returned dependency source when implementation details are needed, with approval for \
+         outside-root paths. For library/API documentation and examples, use a relevant available \
+         MCP tool, specifying the project's dependency version and checking whether the returned \
+         documentation matches it. Do not assume documentation only covers the latest release. \
+         Inspect the resolved dependency rather than scanning installed versions unless comparing \
+         releases is necessary. Use text search when semantic navigation is unavailable, fails, \
+         or leaves a specific gap. Do not claim a tool is unreliable without an observed failure, \
+         or claim capabilities absent from its schema.\n\
          For symbol usages, prefer find_usages when available. For a question asking only where \
          a symbol is used, an untruncated result without an incompleteness warning is sufficient, \
          including zero matches: answer only with files, lines and enclosing callers when available, \
