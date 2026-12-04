@@ -281,7 +281,7 @@ impl Session {
             .unwrap_or_default()
             .as_millis() as u64;
         let previous = LAST
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
                 Some(millis.max(last.saturating_add(1)))
             })
             .unwrap();
