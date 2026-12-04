@@ -4012,7 +4012,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "xarness"
-version = "0.16.5"
+version = "0.16.6"
 dependencies = [
  "anyhow",
  "arboard",
