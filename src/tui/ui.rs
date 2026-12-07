@@ -553,7 +553,7 @@ fn kilo(n: u32) -> String {
     }
 }
 
-pub(super) fn log_text(log: &[Entry]) -> Text<'static> {
+pub(super) fn log_text(log: &[Entry], width: u16) -> Text<'static> {
     let mut lines: Vec<Line> = Vec::new();
     for entry in log.iter() {
         match entry {
@@ -563,7 +563,7 @@ pub(super) fn log_text(log: &[Entry]) -> Text<'static> {
                     lines.push(Line::from(format!("{prefix}{l}")).bold().fg(Color::Blue));
                 }
             }
-            Entry::Assistant(t) => lines.extend(markdown::render(t).lines),
+            Entry::Assistant(t) => lines.extend(markdown::parse(t).render(width).lines),
             Entry::Tool {
                 name,
                 arguments,

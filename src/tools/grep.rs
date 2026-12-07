@@ -185,6 +185,14 @@ impl Grep {
     }
 }
 
+/// The innermost definition around `line`, named the way `read_symbol` accepts it.
+fn enclosing(defs: &[Def], line: usize) -> Option<String> {
+    let k = (0..defs.len())
+        .filter(|&k| defs[k].start <= line && line <= defs[k].end)
+        .min_by_key(|&k| defs[k].end - defs[k].start)?;
+    Some(defs[k].qualified_name.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,12 +316,4 @@ mod tests {
             assert!(!out.contains("ignored.rs"));
         }
     }
-}
-
-/// The innermost definition around `line`, named the way `read_symbol` accepts it.
-fn enclosing(defs: &[Def], line: usize) -> Option<String> {
-    let k = (0..defs.len())
-        .filter(|&k| defs[k].start <= line && line <= defs[k].end)
-        .min_by_key(|&k| defs[k].end - defs[k].start)?;
-    Some(defs[k].qualified_name.clone())
 }
