@@ -59,6 +59,8 @@ pub enum AgentEvent {
     /// Ephemeral reasoning was released under context pressure; messages and tool results stay.
     ReasoningPruned {
         estimated_tokens: u32,
+        /// Reasoning was cleared from all messages before this history index.
+        before: usize,
     },
     /// A request finished, with its tool calls run.
     Metrics(Box<metrics::Request>),
@@ -291,7 +293,7 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
                 })
                 .sum::<usize>();
         let reserve = r.model.max_tokens.unwrap_or(DEFAULT_OUTPUT_RESERVE);
-        let history = request_history(&r.history);
+        let history = r.history.clone();
         let mut estimated = fixed + history.iter().map(message_tokens).sum::<usize>();
         let part = |s: Option<&str>| s.map_or(0, estimate_tokens);
         let parts = [
@@ -354,10 +356,11 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
         {
             // Keep the prefix stable while it fits. Before stopping, reclaim only ephemeral
             // reasoning from earlier steps; keep the latest step's reasoning for continuity.
-            let reclaimed = prune_reasoning(&mut r.history);
+            let (before, reclaimed) = prune_reasoning(&mut r.history);
             if reclaimed > 0 {
                 sink(AgentEvent::ReasoningPruned {
                     estimated_tokens: (reclaimed as f64 * scale).ceil() as u32,
+                    before,
                 });
                 continue 'turn;
             }
@@ -537,13 +540,7 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
         stats.tools_ms = tools_started.elapsed().as_millis() as u64;
         sink(AgentEvent::Metrics(Box::new(stats)));
         r.history.extend(batch.iter().cloned());
-        // Only this run needs reasoning for the next model request. Committed history must
-        // stay reasoning-free, including when the run is later cancelled or fails.
-        for message in &mut batch {
-            if let Message::Assistant { reasoning, .. } = message {
-                reasoning.clear();
-            }
-        }
+        // Keep reasoning in session memory too; Message's serialization omits it from disk.
         sink(AgentEvent::Commit { messages: batch });
 
         if let Some(text) = final_text {
@@ -1001,12 +998,12 @@ fn sub_sink(parent: &Sink, def: &Subagent, label: String, task: String) -> Sink 
             }
             parent(AgentEvent::Diagnostic(meta))
         }
-        AgentEvent::ReasoningPruned { estimated_tokens } => {
-            parent(AgentEvent::Diagnostic(serde_json::json!({
-                "event": "reasoning_pruned", "estimated_tokens": estimated_tokens,
-                "agent": label, "model": model
-            })))
-        }
+        AgentEvent::ReasoningPruned {
+            estimated_tokens, ..
+        } => parent(AgentEvent::Diagnostic(serde_json::json!({
+            "event": "reasoning_pruned", "estimated_tokens": estimated_tokens,
+            "agent": label, "model": model
+        }))),
         AgentEvent::Retrying { reason, delay } => parent(AgentEvent::Retrying {
             reason: format!("{label}: {reason}"),
             delay,
@@ -1287,38 +1284,18 @@ fn last_user(history: &[Message]) -> usize {
         .unwrap_or(0)
 }
 
-/// Preserve every message and tool result. Only reasoning from completed turns is omitted.
-fn request_history(history: &[Message]) -> Vec<Message> {
+/// Release session reasoning once the next request no longer fits, keeping the latest
+/// assistant's reasoning in the current turn. Return the cleared prefix boundary and token
+/// estimate so the session can apply the same change. Messages and tool results stay intact.
+fn prune_reasoning(history: &mut [Message]) -> (usize, usize) {
     let turn = last_user(history);
-    history
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let mut m = m.clone();
-            if i <= turn
-                && let Message::Assistant { reasoning, .. } = &mut m
-            {
-                reasoning.clear();
-            }
-            m
-        })
-        .collect()
-}
-
-/// Release earlier steps' ephemeral reasoning once the next request no longer fits. Mutating
-/// the run prevents discarded blocks from reappearing in later requests. Persisted messages,
-/// tool arguments/results and the latest reasoning block remain intact.
-fn prune_reasoning(history: &mut [Message]) -> usize {
-    let turn = last_user(history);
-    let Some(last) = history
+    let before = history
         .iter()
         .rposition(|m| matches!(m, Message::Assistant { .. }))
         .filter(|&i| i > turn)
-    else {
-        return 0;
-    };
+        .unwrap_or(history.len());
     let mut reclaimed = 0;
-    for message in &mut history[turn + 1..last] {
+    for message in &mut history[..before] {
         if let Message::Assistant { reasoning, .. } = message
             && !reasoning.is_empty()
         {
@@ -1326,7 +1303,7 @@ fn prune_reasoning(history: &mut [Message]) -> usize {
             reasoning.clear();
         }
     }
-    reclaimed
+    (before, reclaimed)
 }
 
 fn window_source(r: &Run, window: Option<u32>) -> &'static str {
@@ -1756,7 +1733,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(pair.len(), 2);
-        assert!(matches!(&pair[0], Message::Assistant { reasoning, .. } if reasoning.is_empty()));
+        assert!(
+            matches!(&pair[0], Message::Assistant { reasoning, .. } if reasoning.len() == 150_000)
+        );
     }
 
     #[tokio::test]
@@ -1787,7 +1766,9 @@ mod tests {
 
     #[tokio::test]
     async fn context_pressure_releases_earlier_reasoning_without_losing_messages() {
-        for tool_result_fills_window in [false, true] {
+        for (tool_result_fills_window, completed_turn) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let provider = Arc::new(RecordingProvider::default());
             let mut run = test_run(provider.clone(), 40_000);
             run.history.extend([
@@ -1822,6 +1803,10 @@ mod tests {
                     }),
                 },
             ]);
+            if completed_turn {
+                run.history.insert(3, Message::User("next task".into()));
+            }
+            let latest = if completed_turn { 4 } else { 3 };
             let original = serde_json::to_value(&run.history).unwrap();
             let events = Arc::new(Mutex::new(Vec::new()));
             let captured = events.clone();
@@ -1835,7 +1820,8 @@ mod tests {
                     .filter(|e| matches!(
                         e,
                         AgentEvent::ReasoningPruned {
-                            estimated_tokens: 50_000
+                            estimated_tokens: 50_000,
+                            ..
                         }
                     ))
                     .count(),
@@ -1845,7 +1831,7 @@ mod tests {
                 matches!(&run.history[1], Message::Assistant { reasoning, .. } if reasoning.is_empty())
             );
             assert!(
-                matches!(&run.history[3], Message::Assistant { reasoning, .. } if reasoning == "keep this plan")
+                matches!(&run.history[latest], Message::Assistant { reasoning, .. } if reasoning == "keep this plan")
             );
             if tool_result_fills_window {
                 // Reasoning cleanup cannot discard a file or loaded skill to avoid a pause.
@@ -1866,7 +1852,7 @@ mod tests {
                     matches!(&sent[1], Message::Assistant { reasoning, .. } if reasoning.is_empty())
                 );
                 assert!(
-                    matches!(&sent[3], Message::Assistant { reasoning, .. } if reasoning == "keep this plan")
+                    matches!(&sent[latest], Message::Assistant { reasoning, .. } if reasoning == "keep this plan")
                 );
                 assert!(
                     !events
@@ -1875,6 +1861,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn completed_turn_reasoning_is_released_before_first_request() {
+        let provider = Arc::new(RecordingProvider::default());
+        let mut run = test_run(provider.clone(), 40_000);
+        run.history.extend([
+            Message::Assistant {
+                content: "previous answer".into(),
+                reasoning: "x".repeat(150_000),
+                tool_calls: Vec::new(),
+            },
+            Message::User("next task".into()),
+        ]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let sink: Sink = Arc::new(move |e| captured.lock().unwrap().push(e));
+        assert_eq!(drive(&mut run, &sink).await.unwrap().text, "summary");
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            matches!(&requests[0].messages[2], Message::Assistant { content, reasoning, .. }
+            if content == "previous answer" && reasoning.is_empty())
+        );
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            AgentEvent::ReasoningPruned {
+                before: 3,
+                estimated_tokens: 50_000
+            }
+        )));
     }
 
     #[tokio::test]
@@ -1945,45 +1962,8 @@ mod tests {
         assert_eq!(provider.requests.lock().unwrap().len(), 2);
     }
 
-    #[test]
-    fn reasoning_kept_throughout_current_turn() {
-        let step = |id: &str| Message::Assistant {
-            content: String::new(),
-            reasoning: "think".into(),
-            tool_calls: vec![ToolCall {
-                id: id.into(),
-                name: "read_file".into(),
-                arguments: "{}".into(),
-            }],
-        };
-        let output = |id: &str| Message::Tool {
-            call_id: id.into(),
-            content: "x".into(),
-        };
-        let reasoning = |m: &Message| match m {
-            Message::Assistant { reasoning, .. } => reasoning.clone(),
-            _ => unreachable!(),
-        };
-        let mut history = vec![Message::User("q".into()), step("a"), output("a")];
-        let prefix = request_history(&history);
-        history.extend([step("b"), output("b")]);
-        let elided = request_history(&history);
-        assert_eq!(reasoning(&elided[1]), "think");
-        assert_eq!(reasoning(&elided[3]), "think");
-        // Serializing Message skips reasoning, so compare that field separately above.
-        assert_eq!(
-            serde_json::to_value(&elided[..prefix.len()]).unwrap(),
-            serde_json::to_value(&prefix).unwrap()
-        );
-
-        history.push(Message::User("next".into()));
-        let elided = request_history(&history);
-        assert_eq!(reasoning(&elided[1]), "");
-        assert_eq!(reasoning(&elided[3]), "");
-    }
-
     #[tokio::test]
-    async fn reasoning_stays_in_run_but_out_of_commits() {
+    async fn reasoning_preserves_request_prefix_across_runs_but_is_not_serialized() {
         use futures::stream::{self, BoxStream};
 
         #[derive(Default)]
@@ -2049,8 +2029,15 @@ mod tests {
         });
         assert_eq!(drive(&mut run, &sink).await.unwrap().text, "step 2");
 
+        // Recreate the next run from committed session messages, as the TUI does.
+        run.history = vec![Message::User("q".into())];
+        run.history
+            .extend(committed.lock().unwrap().iter().cloned());
+        run.history.push(Message::User("next task".into()));
+        assert_eq!(drive(&mut run, &sink).await.unwrap().text, "step 3");
+
         let requests = provider.0.lock().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         for (step, req) in requests.iter().enumerate() {
             let reasoning: Vec<_> = req
                 .messages
@@ -2073,12 +2060,19 @@ mod tests {
             }
         }
         let committed = committed.lock().unwrap();
-        assert_eq!(committed.len(), 5);
-        assert!(committed.iter().all(|m| match m {
-            Message::Assistant { reasoning, .. } => reasoning.is_empty(),
-            _ => true,
-        }));
-        // Even the private run history must serialize without reasoning.
+        assert_eq!(committed.len(), 6);
+        let reasoning: Vec<_> = committed
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant { reasoning, .. } => Some(reasoning.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasoning,
+            ["thinking 0", "thinking 1", "thinking 2", "thinking 3"]
+        );
+        // Session serialization must omit reasoning while retaining messages and results.
         let saved = serde_json::to_string(&run.history).unwrap();
         assert!(!saved.contains("thinking"));
         assert!(!saved.contains("reasoning"));
@@ -2105,33 +2099,45 @@ mod tests {
         assert_eq!(call_groups(&calls, false).len(), calls.len());
     }
 
-    #[test]
-    fn long_arguments_preserved_after_turn() {
+    #[tokio::test]
+    async fn long_arguments_preserved_after_turn() {
         let args = serde_json::json!({ "path": "src/a.rs", "old_string": "x".repeat(300) });
-        let mut history = vec![
+        let provider = Arc::new(RecordingProvider::default());
+        let mut run = test_run(provider.clone(), 128_000);
+        run.history = vec![
             Message::User("q".into()),
             Message::Assistant {
                 content: String::new(),
-                reasoning: String::new(),
+                reasoning: "edit reasoning".into(),
                 tool_calls: vec![ToolCall {
                     id: "e".into(),
                     name: "edit_file".into(),
                     arguments: args.to_string(),
                 }],
             },
+            Message::Tool {
+                call_id: "e".into(),
+                content: "edited".into(),
+            },
+            Message::User("next".into()),
         ];
-        let arguments = |h: &[Message]| match &request_history(h)[1] {
-            Message::Assistant { tool_calls, .. } => {
-                serde_json::from_str::<Value>(&tool_calls[0].arguments).unwrap()
+        let sink: Sink = Arc::new(|_| {});
+        drive(&mut run, &sink).await.unwrap();
+        let requests = provider.requests.lock().unwrap();
+        match &requests[0].messages[2] {
+            Message::Assistant {
+                tool_calls,
+                reasoning,
+                ..
+            } => {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&tool_calls[0].arguments).unwrap(),
+                    args
+                );
+                assert_eq!(reasoning, "edit reasoning");
             }
-            _ => unreachable!(),
-        };
-        assert_eq!(arguments(&history), args);
-
-        history.push(Message::User("next".into()));
-        let elided = arguments(&history);
-        assert_eq!(elided["path"], "src/a.rs");
-        assert_eq!(elided, args);
+            _ => panic!("expected preserved tool call"),
+        }
     }
 
     #[test]

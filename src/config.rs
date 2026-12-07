@@ -238,7 +238,10 @@ fn think_preset(name: &str) -> Result<IndexMap<String, Value>, String> {
                     "min_p": 0.0,
                     "presence_penalty": if enabled { 0.0 } else { 1.5 },
                     "repeat_penalty": 1.0,
-                    "chat_template_kwargs": { "enable_thinking": enabled }
+                    "chat_template_kwargs": {
+                        "enable_thinking": enabled,
+                        "preserve_thinking": true
+                    }
                 });
                 if enabled {
                     patch["reasoning_effort"] =
@@ -281,7 +284,9 @@ fn qwen_switch_levels() -> IndexMap<String, Value> {
         .map(|(level, enabled)| {
             (
                 level.to_string(),
-                json!({ "chat_template_kwargs": { "enable_thinking": enabled } }),
+                json!({ "chat_template_kwargs": {
+                    "enable_thinking": enabled, "preserve_thinking": true
+                } }),
             )
         })
         .collect()
@@ -613,7 +618,7 @@ mod tests {
             json!({
                 "temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0,
                 "presence_penalty": 1.5, "repeat_penalty": 1.0,
-                "chat_template_kwargs": { "enable_thinking": false }
+                "chat_template_kwargs": { "enable_thinking": false, "preserve_thinking": true }
             })
         );
         assert_eq!(
@@ -622,7 +627,7 @@ mod tests {
                 "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
                 "presence_penalty": 0.0, "repeat_penalty": 1.0,
                 "reasoning_effort": "medium",
-                "chat_template_kwargs": { "enable_thinking": true },
+                "chat_template_kwargs": { "enable_thinking": true, "preserve_thinking": true },
                 "thinking_budget_tokens": 512,
                 "reasoning_budget_message": "Conclude your reasoning and provide the answer or tool call."
             })
@@ -632,6 +637,9 @@ mod tests {
         let xhigh = &think.levels["xhigh"];
         assert_eq!(xhigh["reasoning_effort"], "xhigh");
         assert_eq!(xhigh["chat_template_kwargs"]["enable_thinking"], true);
+        for patch in think.levels.values() {
+            assert_eq!(patch["chat_template_kwargs"]["preserve_thinking"], true);
+        }
         assert!(
             !xhigh
                 .as_object()
@@ -672,7 +680,7 @@ mod tests {
         assert_eq!(think.default, None);
         assert_eq!(
             think.levels["on"],
-            json!({ "chat_template_kwargs": { "enable_thinking": true } })
+            json!({ "chat_template_kwargs": { "enable_thinking": true, "preserve_thinking": true } })
         );
     }
 
@@ -693,7 +701,7 @@ mod tests {
         assert_eq!(think.levels.len(), 2);
         assert_eq!(
             think.levels["off"],
-            json!({ "chat_template_kwargs": { "enable_thinking": false } })
+            json!({ "chat_template_kwargs": { "enable_thinking": false, "preserve_thinking": true } })
         );
         let typed: ThinkConfig = serde_json::from_value(json!({ "kind": "qwen" })).unwrap();
         assert_eq!(

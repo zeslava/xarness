@@ -133,7 +133,7 @@ If `context_window` is not set, xarness tries to fetch `n_ctx` from the llama.cp
 
 Set `think` on a provider or a model. A model inherits the provider's setting unless it defines its own. Use `/think` to list available levels and `/think <level>` to select one.
 
-Reasoning from every step stays in memory for the current turn and is sent back between tool calls to keep the prefix stable for the KV cache. It is excluded from the next turn's history and never written to disk.
+Reasoning from every committed step stays in session memory and is sent back between tool calls and user turns to keep the prefix stable for the KV cache. Finishing or interrupting a turn does not clear it. Reasoning is never written to disk: `/resume` restores history without it.
 
 For a typical setup, choose a preset and an initial level:
 
@@ -177,6 +177,8 @@ For `claude`, set `max_tokens` above the selected level's budget (for example, 1
 
 In the `qwen` preset, `low`, `medium`, and `high` send `reasoning_effort: "medium"` with llama.cpp budgets of 512 / 1024 / 2048 tokens; `xhigh` sends `reasoning_effort: "xhigh"` without an explicit budget. Budgeted levels set `reasoning_budget_message: "Conclude your reasoning and provide the answer or tool call."`. Sampling for disabled / enabled thinking is `temperature` 0.7 / 1.0, `top_p` 0.8 / 0.95, and `presence_penalty` 1.5 / 0.0; shared values are `top_k: 20`, `min_p: 0.0`, `repeat_penalty: 1.0`. These are xarness preset settings for local llama.cpp, rather than universal parameters for every Qwen endpoint.
 
+Both forms of the `qwen` preset also send `chat_template_kwargs.preserve_thinking: true`, including at `off`, so templates supporting this option retain reasoning from previous turns. If the template strips earlier reasoning and does not support this option, retaining it in xarness alone cannot preserve the KV cache across turns. For example, the [standard Qwen3 template](https://huggingface.co/Qwen/Qwen3-8B/blob/main/tokenizer_config.json) strips earlier reasoning, while the [Qwen3.6 template](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/chat_template.jinja) supports `preserve_thinking`.
+
 Legacy forms remain supported: `"think": ["low", "high"]` or an object with a `levels` list and no `kind` send level names literally as `reasoning_effort`. The `kind: "reasoning_effort"` preset does the same; without `levels`, it provides `low`, `medium`, and `high`. The short form `"think": "qwen"` preserves just the `on` / `off` switch, without sampling settings or budgets. Other preset names can also be given as strings, without selecting a default level.
 
 You can also define arbitrary request fields explicitly. For example, instead of the preset, add the following `think` field to the `local` provider object:
@@ -187,10 +189,10 @@ You can also define arbitrary request fields explicitly. For example, instead of
     "default": "off",
     "levels": {
       "on": {
-        "chat_template_kwargs": { "enable_thinking": true }
+        "chat_template_kwargs": { "enable_thinking": true, "preserve_thinking": true }
       },
       "off": {
-        "chat_template_kwargs": { "enable_thinking": false }
+        "chat_template_kwargs": { "enable_thinking": false, "preserve_thinking": true }
       }
     }
   }
@@ -408,6 +410,8 @@ xarness --continue
 Command line: `xarness --help` lists all flags and subcommands (`xarness mcp --help` for `mcp`); `xarness --version` prints the version.
 
 History is sent intact: xarness never drops older turns or tool results to make room. Near the limit it shows the window size and output reserve. If the next request cannot fit, the turn stops and suggests `/compact` or `/clear`. `/clear` starts a new session and keeps the old log. Automatic compaction requires the `auto_compact` setting.
+
+If the next request cannot fit, xarness first releases reasoning from completed turns and earlier steps of the current turn, keeping the latest assistant reasoning in the current turn and all messages, tool arguments, and results. The cleanup updates session memory so discarded reasoning cannot reappear in later turns. The interface shows the estimated tokens released; part of the cache prefix is rebuilt. If the request still does not fit, the turn stops. This cleanup does not summarize history or replace `/compact`.
 
 `/compact` reads the entire history, in chunks if necessary, and appends a JSONL `checkpoint` without deleting earlier records. `/resume` loads the latest checkpoint and subsequent messages. After manual compaction, send a message to continue the task. Failed or cancelled compaction leaves history unchanged.
 

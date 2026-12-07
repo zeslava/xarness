@@ -1726,12 +1726,20 @@ impl App {
             }
             AgentEvent::RequestStarted(stats) => self.record_request("request_started", *stats),
             AgentEvent::Diagnostic(meta) => self.record_diagnostic(meta),
-            AgentEvent::ReasoningPruned { estimated_tokens } => {
+            AgentEvent::ReasoningPruned {
+                estimated_tokens,
+                before,
+            } => {
+                for message in self.history.iter_mut().take(before) {
+                    if let Message::Assistant { reasoning, .. } = message {
+                        reasoning.clear();
+                    }
+                }
                 self.record_diagnostic(serde_json::json!({
                     "event": "reasoning_pruned", "estimated_tokens": estimated_tokens
                 }));
                 self.push_log(Entry::Info(format!(
-                    "Context: released about {estimated_tokens} tokens of earlier reasoning; latest reasoning and all messages/tool results kept."
+                    "Context: released about {estimated_tokens} tokens of earlier reasoning; latest reasoning in the current turn and all messages/tool results kept."
                 )));
             }
             AgentEvent::ContextFull {
@@ -2131,6 +2139,122 @@ mod path_tests {
     }
 
     #[tokio::test]
+    async fn session_reasoning_survives_runs_and_interrupts_but_pruning_and_resume_clear_it() {
+        use crate::domain::message::ToolCall;
+
+        let root =
+            std::env::temp_dir().join(format!("xarness-reasoning-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let skills = Arc::new(Skills::default());
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (bg, _) = tokio::sync::mpsc::unbounded_channel();
+        let (map, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            serde_json::from_value(serde_json::json!({
+                "providers": { "test": {
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "models": [{ "id": "test", "context_window": 128_000 }]
+                } }
+            }))
+            .unwrap(),
+            ToolRegistry::new(root.clone(), skills.clone()),
+            skills,
+            tx,
+            bg,
+            map,
+            false,
+        )
+        .unwrap();
+        app.history.push(Message::User("task".into()));
+        app.on_agent_event(
+            app.run_id,
+            AgentEvent::Commit {
+                messages: vec![
+                    Message::Assistant {
+                        content: "inspect".into(),
+                        reasoning: "private session reasoning".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "read".into(),
+                            name: "read_file".into(),
+                            arguments: "{}".into(),
+                        }],
+                    },
+                    Message::Tool {
+                        call_id: "read".into(),
+                        content: "saved result".into(),
+                    },
+                ],
+            },
+        );
+        app.on_agent_event(app.run_id, AgentEvent::Finished);
+        app.history.push(Message::User("next task".into()));
+        let next = app.new_run().unwrap();
+        assert!(
+            matches!(&next.history[1], Message::Assistant { reasoning, .. }
+            if reasoning == "private session reasoning")
+        );
+
+        // Esc keeps committed reasoning; a stale cleanup must not change the session.
+        let interrupted_id = app.run_id;
+        app.running = Some(tokio::spawn(std::future::pending()));
+        app.interrupt();
+        app.on_agent_event(
+            interrupted_id,
+            AgentEvent::ReasoningPruned {
+                before: 2,
+                estimated_tokens: 10,
+            },
+        );
+        assert!(
+            matches!(&app.new_run().unwrap().history[1], Message::Assistant { reasoning, .. }
+            if reasoning == "private session reasoning")
+        );
+
+        // Cleanup is applied to session memory, so a later run cannot restore it.
+        app.on_agent_event(
+            app.run_id,
+            AgentEvent::ReasoningPruned {
+                before: 2,
+                estimated_tokens: 10,
+            },
+        );
+        assert!(
+            matches!(&app.new_run().unwrap().history[1], Message::Assistant { reasoning, .. }
+            if reasoning.is_empty())
+        );
+        app.on_agent_event(
+            app.run_id,
+            AgentEvent::Commit {
+                messages: vec![Message::Assistant {
+                    content: "answer".into(),
+                    reasoning: "private latest reasoning".into(),
+                    tool_calls: Vec::new(),
+                }],
+            },
+        );
+        flush_session(&mut app).await;
+        let path = session::list(&root)[0].path.clone();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("private session reasoning"));
+        assert!(!raw.contains("private latest reasoning"));
+        assert!(raw.contains("saved result"));
+        app.resume_index(0);
+        flush_session(&mut app).await;
+        let resumed = app.new_run().unwrap();
+        assert!(resumed.history.iter().all(|m| match m {
+            Message::Assistant { reasoning, .. } => reasoning.is_empty(),
+            _ => true,
+        }));
+        assert!(
+            matches!(&resumed.history[2], Message::Tool { content, .. } if content == "saved result")
+        );
+        app.command(Command::Clear);
+        assert!(app.new_run().unwrap().history.is_empty());
+        app.writer.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn context_pause_keeps_queued_work_and_diagnostics_out_of_history() {
         let root = std::env::temp_dir().join(format!("xarness-context-ui-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -2172,6 +2296,7 @@ mod path_tests {
             app.run_id + 1,
             AgentEvent::ReasoningPruned {
                 estimated_tokens: 50_000,
+                before: 1,
             },
         );
         assert!(!app.log.prepare(120).text.to_string().contains("released"));
@@ -2179,6 +2304,7 @@ mod path_tests {
             app.run_id,
             AgentEvent::ReasoningPruned {
                 estimated_tokens: 50_000,
+                before: 1,
             },
         );
         assert!(

@@ -25,8 +25,8 @@ pub enum Message {
     User(String),
     Assistant {
         content: String,
-        /// Sent back only within the current turn, as the models' chat templates expect.
-        /// Not persisted: a restored turn is never the current one.
+        /// Kept in session memory and sent back to preserve the request prefix across turns.
+        /// Never persisted; resuming from disk starts without reasoning.
         #[serde(skip)]
         reasoning: String,
         tool_calls: Vec<ToolCall>,
