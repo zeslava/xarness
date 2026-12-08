@@ -237,6 +237,8 @@ impl Active {
 
 /// Answers to a tool call approval, in menu order.
 pub const APPROVAL_OPTIONS: [&str; 3] = ["yes", "allow for session", "no"];
+/// Index of the decline option, the only one that shows and collects a typed reason.
+pub const DECLINE_OPTION: usize = APPROVAL_OPTIONS.len() - 1;
 
 pub struct BackgroundRun {
     pub id: ExecutionId,
@@ -601,7 +603,9 @@ impl App {
         match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
             Event::Paste(text)
-                if self.approval().is_some_and(|a| a.presented)
+                if self
+                    .approval()
+                    .is_some_and(|a| a.presented && a.choice == Some(DECLINE_OPTION))
                     || (self.approval.is_empty()
                         && (!self.sidebar.is_open() || self.sidebar.command_entry)) =>
             {
@@ -851,7 +855,10 @@ impl App {
                 );
                 return;
             }
-            if matches!(key.code, KeyCode::Up | KeyCode::Down)
+            // Only the decline option collects a typed reason; everything else stays with
+            // the question while it is on display.
+            if a.choice != Some(DECLINE_OPTION)
+                || matches!(key.code, KeyCode::Up | KeyCode::Down)
                 || (ctrl && matches!(key.code, KeyCode::Char('p' | 'n')))
             {
                 return;

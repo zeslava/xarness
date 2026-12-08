@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{APPROVAL_OPTIONS, App, Approval, Entry, FlashKind, Phase, Selection, ToolStatus};
+use super::app::{APPROVAL_OPTIONS, App, Approval, DECLINE_OPTION, Entry, FlashKind, Phase, Selection, ToolStatus};
 use super::{
     markdown,
     sidebar::{Screen, Sidebar},
@@ -40,11 +40,12 @@ const UNSEEN_MARK: &str = "↓";
 const OK_MARK: &str = "✓";
 
 pub fn draw(f: &mut Frame, app: &mut App, now: Instant) -> Option<u64> {
-    let prompt = if app.approval().is_some() {
-        "Reason: "
-    } else {
-        PROMPT
-    };
+    // The input line is the decline reason; while a question is on display it is shown
+    // only while the "no" option is highlighted, with the question panel as the focus.
+    let decline = app
+        .approval()
+        .is_some_and(|a| a.choice == Some(DECLINE_OPTION));
+    let prompt = if decline { "Reason: " } else { PROMPT };
     let width = (f.area().width as usize)
         .saturating_sub(prompt.width())
         .max(1);
@@ -153,41 +154,45 @@ pub fn draw(f: &mut Frame, app: &mut App, now: Instant) -> Option<u64> {
     let skip = (keep as u16 + 1).saturating_sub(panel_area.height);
     f.render_widget(Paragraph::new(panel).scroll((skip, 0)), panel_area);
 
-    let first = (cur_row + 1).saturating_sub(input_rows);
-    let visible: Vec<Line> = rows
-        .into_iter()
-        .enumerate()
-        .skip(first)
-        .take(input_rows)
-        .map(|(i, r)| {
-            if i == 0 && first == 0 {
-                Line::from(vec![
-                    Span::styled(prompt, Style::new().fg(accent).bold()),
-                    Span::raw(r),
-                ])
-            } else {
-                Line::from(r)
-            }
-        })
-        .collect();
-    f.render_widget(
-        Paragraph::new(visible).block(
-            Block::default()
-                .borders(Borders::TOP)
-                .border_style(Style::new().fg(Color::Gray)),
-        ),
-        input_area,
-    );
-    let cursor_col = if first == 0 && cur_row == 0 {
-        cur_col + prompt.width()
-    } else {
-        cur_col
-    };
-    if !inspecting {
-        f.set_cursor_position(Position::new(
-            input_area.x + cursor_col as u16,
-            input_area.y + 1 + (cur_row - first) as u16,
-        ));
+    // With a question on display the input line is hidden unless the "no" option is
+    // highlighted; the area stays blank, keeping the layout stable.
+    if !app.approval().is_some() || decline {
+        let first = (cur_row + 1).saturating_sub(input_rows);
+        let visible: Vec<Line> = rows
+            .into_iter()
+            .enumerate()
+            .skip(first)
+            .take(input_rows)
+            .map(|(i, r)| {
+                if i == 0 && first == 0 {
+                    Line::from(vec![
+                        Span::styled(prompt, Style::new().fg(accent).bold()),
+                        Span::raw(r),
+                    ])
+                } else {
+                    Line::from(r)
+                }
+            })
+            .collect();
+        f.render_widget(
+            Paragraph::new(visible).block(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .border_style(Style::new().fg(Color::Gray)),
+            ),
+            input_area,
+        );
+        let cursor_col = if first == 0 && cur_row == 0 {
+            cur_col + prompt.width()
+        } else {
+            cur_col
+        };
+        if !inspecting {
+            f.set_cursor_position(Position::new(
+                input_area.x + cursor_col as u16,
+                input_area.y + 1 + (cur_row - first) as u16,
+            ));
+        }
     }
     let status = status_line(app, status_area.width as usize);
     let used = status.width();
