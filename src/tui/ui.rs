@@ -8,7 +8,9 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{APPROVAL_OPTIONS, App, Approval, DECLINE_OPTION, Entry, FlashKind, Phase, Selection, ToolStatus};
+use super::app::{
+    APPROVAL_OPTIONS, App, Approval, DECLINE_OPTION, Entry, FlashKind, Phase, Selection, ToolStatus,
+};
 use super::{
     markdown,
     sidebar::{Screen, Sidebar},
