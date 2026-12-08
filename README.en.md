@@ -233,7 +233,7 @@ In `headers_env`, specify the name of an environment variable containing the com
 - `"tools": ["tool_name"]` — expose only the listed server tools; all are available if omitted.
 - `"enabled": false` — disable the server.
 
-Servers connect in the background at startup. `/mcp` shows their status and the available tools with descriptions, grouped by server; tools are exposed to the model as `server__tool`, and only the allowed tools are shown when `tools` is set. `xarness mcp status` prints the same connection check from the command line.
+Servers connect in the background at startup. `/mcp` opens a scrollable panel with their status and the available tools with descriptions, grouped by server; tools are exposed to the model as `server__tool`, and only the allowed tools are shown when `tools` is set. `xarness mcp status` prints the same connection check from the command line. Opening the panel does not reconnect or refresh servers; it shows the existing startup connection result.
 
 For an HTTP server with OAuth, add `"oauth": {}`. xarness discovers the authorization server from the MCP metadata, registers a client (if the server supports dynamic registration) and signs in through a browser with PKCE. For a pre-registered client, provide its parameters, for example:
 
@@ -380,7 +380,11 @@ The main agent invokes a helper through the `agent` tool. The subagent gets its 
 
 If `model` is omitted, the calling agent's model is used. You can add `"think": "off"` to the `reviewer` object if that level is configured for the model. The optional `extra` object supplies JSON request fields that override the selected `think` level.
 
-By default, consecutive subagent calls in a single response run in parallel; background calls are also available. For a server with a single slot, set `"agents_parallel": false` **at the top level of the configuration**. `/agents` opens a pane for running helpers; `/agents list` lists their definitions.
+By default, consecutive subagent calls in a single response run in parallel; background calls are also available. For a server with a single slot, set `"agents_parallel": false` **at the top level of the configuration**. `/agents` opens execution inspection; `/agents list` lists definitions. A single available execution opens directly; otherwise you see the list, including an explicit empty state. Use arrow keys to select a row, `Enter` to open output, and `Left` to return to the list. Other starts and completions never switch the output you are reading.
+
+Only `/agents` and `/mcp` open inspection. Within the panel, `/` begins ordinary slash-command entry, allowing section changes within the same visit. `Up` / `Down`, `PgUp` / `PgDn`, and `Home` / `End` navigate the selected output; `End` resumes following its end. The wheel scrolls the viewport under the pointer independently of the conversation. New output preserves your reading position when scrolled up; resize keeps the nearest source passage.
+
+Every execution whose output you open remains readable after completion, with its terminal status and scroll position, until you close inspection. Switching between executions, the list, and MCP keeps these results. `Esc` closes the entire panel and releases completed results; reopening does not restore them. Running agents continue. Close the panel to write an ordinary message; unfinished slash-command text remains in the editor after closing.
 
 ## Using the terminal interface
 
@@ -393,12 +397,13 @@ By default, consecutive subagent calls in a single response run in parallel; bac
 | `/clear` | Clear history and start a new session. |
 | `/resume [n]` | List saved sessions or load one. |
 | `/map` / `/map show` | Rebuild / display the repository map. |
-| `/mcp`, `/lsp`, `/skills`, `/agents list` | Inspect connected extensions. |
-| `/agents` | Open the subagent pane or cycle to the next helper. |
+| `/mcp` | Open existing MCP information in the panel. |
+| `/lsp`, `/skills`, `/agents list` | Inspect extensions and agent definitions. |
+| `/agents` | Open the run list or the sole execution’s output. |
 | `/stats` | Show statistics. |
 | `/help`, `/quit` | Show help / quit. |
 
-`Enter` sends a message; `Shift+Enter` / `Alt+Enter` / `Ctrl+J` insert a new line; `Tab` completes commands and arguments. `Esc` interrupts the current turn or closes the subagent pane. Background tasks continue after an interruption. `PgUp` / `PgDn` and the mouse wheel scroll the conversation; `↑` / `↓` browse input history. `Ctrl+L` fully redraws the screen to clear display artifacts. In an approval prompt, choose an option with the arrow keys or `Tab`, then press `Enter`.
+`Enter` sends a message; `Shift+Enter` / `Alt+Enter` / `Ctrl+J` insert a new line; `Tab` completes commands and arguments. `Esc` closes inspection even during slash-command entry; outside inspection it interrupts the current turn subject to editor completion handling. Background tasks continue after an interruption. `PgUp` / `PgDn` scroll the active view and the wheel scrolls the viewport under the pointer; outside inspection, `↑` / `↓` browse input history. `Ctrl+L` fully redraws the screen to clear display artifacts. An approval temporarily owns input and suspends inspection navigation. When it arrives during inspection, explicitly choose an answer with arrow keys or `Tab` after it appears, then press `Enter`; an accidental `Enter` cannot approve the tool. A rejection reason is edited separately from the pending command, which is restored after the answer. During approval, `Esc` interrupts foreground work before it can close inspection; background agents survive.
 
 Sessions are saved automatically in `./.xarness/sessions/`. Saving and loading run in the background in order; normal exit waits for pending writes to finish. Save failures are shown in the interface. To continue the latest session in the same project:
 

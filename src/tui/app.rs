@@ -14,9 +14,10 @@ use tokio::task::JoinHandle;
 use super::clipboard::Clipboard;
 use super::commands::{self, Command, Completion};
 use super::log::Log;
+use super::sidebar::{Screen, Sidebar};
 use crate::adapters::build_provider;
 use crate::adapters::mcp;
-use crate::agent::{self, AgentEvent, Answer, Background, BackgroundEvent, Run};
+use crate::agent::{self, AgentEvent, Answer, Background, BackgroundEvent, ExecutionId, Run};
 use crate::config::{Config, ModelConfig};
 use crate::domain::message::{Access, Message};
 use crate::domain::ports::{LlmProvider, ToolSpec};
@@ -27,7 +28,7 @@ use crate::skills::{Skill, Skills};
 use crate::subagents::{Subagents, Target};
 use crate::tools::{ToolRegistry, clip};
 
-const WHEEL_LINES: u16 = 3;
+const WHEEL_LINES: usize = 3;
 const FLASH_TTL: Duration = Duration::from_millis(1500);
 /// Pastes over either limit are shown in the input as a `[Pasted #n]` placeholder.
 const PASTE_MAX_LINES: usize = 5;
@@ -99,7 +100,7 @@ pub enum ToolStatus {
 
 impl Entry {
     /// Results arrive in call order for each agent, including parallel `agent` calls.
-    fn finish_tool(log: &mut Log, label: Option<&str>) {
+    pub(super) fn finish_tool(log: &mut Log, label: Option<&str>) {
         let mut found = false;
         log.update_where(
             |entry| {
@@ -120,7 +121,7 @@ impl Entry {
     }
 
     /// Calls cut short by an interrupt or a turn's end have no result to show.
-    fn finish_tools(log: &mut Log) {
+    pub(super) fn finish_tools(log: &mut Log) {
         log.update_where(
             |entry| {
                 matches!(
@@ -238,17 +239,11 @@ impl Active {
 pub const APPROVAL_OPTIONS: [&str; 3] = ["yes", "allow for session", "no"];
 
 pub struct BackgroundRun {
+    pub id: ExecutionId,
     pub label: String,
     /// Its latest tool call.
     pub tool: Option<String>,
     pub started: Instant,
-}
-
-/// A running subagent's conversation, for the live view; dropped when it ends.
-pub struct Transcript {
-    pub label: String,
-    pub log: Log,
-    background: bool,
 }
 
 pub struct Approval {
@@ -260,13 +255,17 @@ pub struct Approval {
     /// From a background subagent, which an interrupt does not stop.
     background: bool,
     /// Highlighted index into `APPROVAL_OPTIONS`.
-    pub choice: usize,
+    pub choice: Option<usize>,
+    pub presentation_id: u64,
+    pub presented: bool,
+    execution: Option<ExecutionId>,
 }
 
 const NO_PROVIDERS: &str = "no providers configured: add one to ~/.config/xarness/config.json \
      or ./.xarness/config.json, then restart";
 
 pub struct App {
+    executions: agent::ExecutionScope,
     config: Config,
     /// `None` until a provider with models is configured.
     active: Option<Active>,
@@ -317,7 +316,7 @@ pub struct App {
     pub completion: usize,
     pub(super) paths: super::paths::Paths,
     /// Lines scrolled up from the bottom of the log.
-    pub scroll: u16,
+    pub scroll: usize,
     /// Log viewport from the last draw, for page scrolling and mapping the mouse.
     pub log_area: Rect,
     /// Wrapped log height from the last draw, to keep a scrolled view in place as it grows.
@@ -341,10 +340,11 @@ pub struct App {
     pub queued: VecDeque<String>,
     /// Background subagents still running, in start order; shown in the panel.
     pub background_runs: Vec<BackgroundRun>,
-    /// Running subagents, in start order.
-    pub transcripts: Vec<Transcript>,
-    /// Label of the transcript shown in the side pane (Ctrl+O), read-only.
-    view: Option<String>,
+    background_started: BTreeSet<ExecutionId>,
+    pub(super) sidebar: Sidebar,
+    pub(super) main_view: super::log::Viewport,
+    approval_serial: u64,
+    parked_editor: Option<(String, usize, Option<usize>, usize)>,
     /// Large pastes, the nth shown as `paste_label(n)` and expanded when sent. Kept for the whole
     /// session so recalled and queued inputs still expand.
     pastes: Vec<String>,
@@ -446,8 +446,12 @@ impl App {
             phase: (Phase::Waiting, Instant::now()),
             queued: VecDeque::new(),
             background_runs: Vec::new(),
-            transcripts: Vec::new(),
-            view: None,
+            background_started: BTreeSet::new(),
+            executions: agent::ExecutionScope::default(),
+            sidebar: Sidebar::default(),
+            main_view: super::log::Viewport::default(),
+            approval_serial: 0,
+            parked_editor: None,
             pastes: Vec::new(),
             notices: Vec::new(),
             approval: VecDeque::new(),
@@ -596,7 +600,13 @@ impl App {
     pub fn on_term_event(&mut self, ev: Event) {
         match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
-            Event::Paste(text) => self.paste(&text),
+            Event::Paste(text)
+                if self.approval().is_some_and(|a| a.presented)
+                    || (self.approval.is_empty()
+                        && (!self.sidebar.is_open() || self.sidebar.command_entry)) =>
+            {
+                self.paste(&text)
+            }
             Event::Mouse(m) => self.on_mouse(m),
             // Content coordinates depend on the wrap width.
             Event::Resize(..) => self.selection = None,
@@ -605,6 +615,43 @@ impl App {
     }
 
     fn on_mouse(&mut self, m: MouseEvent) {
+        let point = Position::new(m.column, m.row);
+        if !self.approval.is_empty() {
+            return;
+        }
+        if self.sidebar.is_open() {
+            if self.sidebar.area.contains(point) {
+                match m.kind {
+                    MouseEventKind::ScrollUp => self.sidebar.scroll(-(WHEEL_LINES as isize)),
+                    MouseEventKind::ScrollDown => self.sidebar.scroll(WHEEL_LINES as isize),
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some((_, id)) = self
+                            .sidebar
+                            .hits
+                            .iter()
+                            .find(|(rect, _)| rect.contains(point))
+                        {
+                            self.sidebar.open(*id);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if m.kind == MouseEventKind::Down(MouseButton::Left)
+                && self.sidebar.back.contains(point)
+            {
+                self.sidebar.screen = Screen::AgentList;
+                return;
+            }
+        }
+        if matches!(
+            m.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) && !self.log_area.contains(point)
+        {
+            return;
+        }
         let area = self.log_area;
         match m.kind {
             MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_add(WHEEL_LINES),
@@ -647,7 +694,7 @@ impl App {
         let row = row.clamp(area.y, area.bottom().saturating_sub(1)) - area.y;
         let col = col.clamp(area.x, area.right().saturating_sub(1)) - area.x;
         let max_scroll = self.log_total.saturating_sub(area.height as usize);
-        let offset = max_scroll.saturating_sub(self.scroll as usize);
+        let offset = max_scroll.saturating_sub(self.scroll);
         (offset + row as usize, col)
     }
 
@@ -762,7 +809,95 @@ impl App {
             self.redraw = true;
             return;
         }
-        // Shift+Enter needs the kitty keyboard protocol; Alt+Enter and Ctrl+J work everywhere.
+        if ctrl && key.code == KeyCode::Char('c') {
+            if quit_armed {
+                self.quit = true;
+            } else if self.is_running() || !self.approval.is_empty() {
+                self.interrupt();
+            } else {
+                self.input.clear();
+                self.cursor = 0;
+                self.recall = None;
+            }
+            self.quit_armed = !self.quit;
+            return;
+        }
+        if let Some(a) = self.approval.front_mut() {
+            if key.code == KeyCode::Esc {
+                return self.interrupt();
+            }
+            if !a.presented {
+                return;
+            }
+            if key.code == KeyCode::Enter && !alt && !key.modifiers.contains(KeyModifiers::SHIFT) {
+                if a.choice.is_some() {
+                    let a = self.approval.pop_front().unwrap();
+                    self.answer(a);
+                }
+                return;
+            }
+            let n = APPROVAL_OPTIONS.len();
+            let step = match key.code {
+                KeyCode::Tab => Some(1),
+                KeyCode::BackTab => Some(n - 1),
+                KeyCode::Right if self.input.is_empty() => Some(1),
+                KeyCode::Left if self.input.is_empty() => Some(n - 1),
+                _ => None,
+            };
+            if let Some(step) = step {
+                a.choice = Some(
+                    a.choice
+                        .map_or(if step == 1 { 0 } else { n - 1 }, |i| (i + step) % n),
+                );
+                return;
+            }
+            if matches!(key.code, KeyCode::Up | KeyCode::Down)
+                || (ctrl && matches!(key.code, KeyCode::Char('p' | 'n')))
+            {
+                return;
+            }
+        } else if self.sidebar.is_open() {
+            if key.code == KeyCode::Esc {
+                self.sidebar.close();
+                self.selection = None;
+                return;
+            }
+            if !self.sidebar.command_entry {
+                match key.code {
+                    KeyCode::Char('/') if !ctrl && !alt => {
+                        self.input = "/".into();
+                        self.cursor = 1;
+                        self.recall = None;
+                        self.completion = 0;
+                        self.sidebar.command_entry = true;
+                    }
+                    KeyCode::Up => self.sidebar.scroll(-1),
+                    KeyCode::Down => self.sidebar.scroll(1),
+                    KeyCode::PageUp => self
+                        .sidebar
+                        .scroll(-(self.sidebar.area.height.saturating_sub(1).max(1) as isize)),
+                    KeyCode::PageDown => self
+                        .sidebar
+                        .scroll(self.sidebar.area.height.saturating_sub(1).max(1) as isize),
+                    KeyCode::Home => self.sidebar.edge(false),
+                    KeyCode::End => self.sidebar.edge(true),
+                    KeyCode::Left if matches!(self.sidebar.screen, Screen::AgentOutput(_)) => {
+                        self.sidebar.screen = Screen::AgentList
+                    }
+                    KeyCode::Enter if self.sidebar.screen == Screen::AgentList => {
+                        if let Some(id) = self.sidebar.selected {
+                            self.sidebar.open(id);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if key.code == KeyCode::Enter && !self.input.starts_with('/') {
+                return;
+            }
+        }
+        // Text input belongs either to command entry, approval reason or the conversation.
         let newline = match key.code {
             KeyCode::Enter => alt || key.modifiers.contains(KeyModifiers::SHIFT),
             KeyCode::Char('j') => ctrl,
@@ -770,32 +905,6 @@ impl App {
         };
         if newline {
             return self.insert("\n");
-        }
-        if let Some(mut a) = self.approval.pop_front() {
-            let n = APPROVAL_OPTIONS.len();
-            // No letter hotkeys: any letter could start a decline reason.
-            match key.code {
-                KeyCode::Enter => return self.answer(a),
-                KeyCode::Esc => return self.interrupt(),
-                _ => {}
-            }
-            // Left/Right move the input cursor once a reason is being typed.
-            let empty = self.input.is_empty();
-            let step = match key.code {
-                KeyCode::Tab => Some(1),
-                KeyCode::Right if empty => Some(1),
-                KeyCode::BackTab => Some(n - 1),
-                KeyCode::Left if empty => Some(n - 1),
-                _ => None,
-            };
-            if let Some(step) = step {
-                a.choice = (a.choice + step) % n;
-            }
-            self.approval.push_front(a);
-            if step.is_some() {
-                return;
-            }
-            // Anything else edits the input, scrolls or quits as usual.
         }
         if !ctrl
             && matches!(
@@ -865,23 +974,10 @@ impl App {
             }
         }
         match key.code {
-            KeyCode::Char('c') if ctrl => {
-                if quit_armed {
-                    self.quit = true;
-                } else if self.is_running() {
-                    self.interrupt();
-                } else {
-                    self.input.clear();
-                    self.cursor = 0;
-                    self.recall = None;
-                }
-                self.quit_armed = !self.quit;
-            }
             KeyCode::Char('p') if ctrl => self.recall_older(),
             KeyCode::Char('n') if ctrl => self.recall_newer(),
             KeyCode::Up => self.recall_older(),
             KeyCode::Down => self.recall_newer(),
-            KeyCode::Esc if self.view.is_some() => self.set_view(None),
             KeyCode::Esc => self.interrupt(),
             KeyCode::Enter => self.submit(),
             KeyCode::Char('w') if ctrl => self.delete(self.word_back(), self.cursor),
@@ -976,8 +1072,8 @@ impl App {
         }
     }
 
-    fn page(&self) -> u16 {
-        self.log_area.height.saturating_sub(1).max(1)
+    fn page(&self) -> usize {
+        self.log_area.height.saturating_sub(1).max(1) as usize
     }
 
     fn recall_older(&mut self) {
@@ -1027,6 +1123,7 @@ impl App {
         }
         self.scroll = 0;
         if text.starts_with('/') {
+            self.sidebar.command_entry = false;
             self.command(commands::parse(&self.expand_pastes(&text)));
             return;
         }
@@ -1106,86 +1203,26 @@ impl App {
     }
 
     pub fn on_background(&mut self, ev: BackgroundEvent) {
-        // Events queued by subagents stopped with `/clear` or `/resume` have no run left.
-        let known = |label: &str| self.background_runs.iter().any(|b| b.label == label);
         match ev {
-            BackgroundEvent::Started { label } => self.background_runs.push(BackgroundRun {
-                label,
-                tool: None,
-                started: Instant::now(),
-            }),
-            BackgroundEvent::Event(AgentEvent::SubagentStarted { agent, task })
-                if known(&agent) =>
+            BackgroundEvent::Started { execution }
+                if execution.id.generation == self.executions.generation
+                    && execution.background =>
             {
-                self.transcripts.push(Transcript {
-                    label: agent,
-                    log: vec![Entry::User(task)].into(),
-                    background: true,
-                })
-            }
-            BackgroundEvent::Event(AgentEvent::SubagentText { agent, text }) => {
-                self.record(&agent, Entry::Assistant(text))
-            }
-            BackgroundEvent::Event(AgentEvent::ToolStart {
-                name,
-                arguments,
-                agent: Some(label),
-            }) => {
-                if let Some(b) = self.background_runs.iter_mut().find(|b| b.label == label) {
-                    b.tool = Some(name.clone());
+                if self.background_started.insert(execution.id) {
+                    self.background_runs.push(BackgroundRun {
+                        id: execution.id,
+                        label: execution.label,
+                        tool: None,
+                        started: Instant::now(),
+                    });
                 }
-                self.record(
-                    &label,
-                    Entry::Tool {
-                        name,
-                        arguments,
-                        agent: None,
-                        status: ToolStatus::Running,
-                    },
-                );
             }
-            BackgroundEvent::Event(AgentEvent::ToolResult {
-                output,
-                is_error,
-                agent: Some(label),
-            }) => self.record(
-                &label,
-                Entry::ToolOutput {
-                    text: output,
-                    is_error,
-                    agent: None,
-                },
-            ),
-            BackgroundEvent::Event(AgentEvent::Approve {
-                name,
-                arguments,
-                agent: Some(label),
-                reply,
-            }) if known(&label) => self.ask(name, arguments, Some(label), reply, true),
-            BackgroundEvent::Event(AgentEvent::Metrics(stats))
-                if stats.agent.as_deref().is_some_and(known) =>
+            BackgroundEvent::Event(ev) => self.child_event(ev, true),
+            BackgroundEvent::Finished { id, label, report }
+                if id.generation == self.executions.generation
+                    && self.background_runs.iter().any(|b| b.id == id) =>
             {
-                self.push_metrics(*stats)
-            }
-            BackgroundEvent::Event(AgentEvent::RequestStarted(stats))
-                if stats.agent.as_deref().is_some_and(known) =>
-            {
-                self.record_request("request_started", *stats)
-            }
-            BackgroundEvent::Event(AgentEvent::Diagnostic(meta))
-                if meta.get("agent").and_then(Value::as_str).is_some_and(known) =>
-            {
-                self.record_diagnostic(meta)
-            }
-            BackgroundEvent::Event(AgentEvent::Retrying { reason, delay }) => self.notify(
-                FlashKind::Error,
-                format!("{reason} · retry in {}s", delay.as_secs()),
-            ),
-            BackgroundEvent::Event(_) => {}
-            BackgroundEvent::Finished { label, .. } if !known(&label) => {}
-            BackgroundEvent::Finished { label, report } => {
-                self.background_runs.retain(|b| b.label != label);
-                self.drop_transcripts(|t| t.label == label);
+                self.background_runs.retain(|b| b.id != id);
                 self.push_log(Entry::Info(format!("agent {label} finished")));
                 self.notices
                     .push(format!("Background agent `{label}` finished:\n{report}"));
@@ -1193,56 +1230,86 @@ impl App {
                     self.send_notices();
                 }
             }
+            _ => {}
         }
     }
 
-    /// Adds to the transcript of subagent `label`; streamed text extends its last response.
-    fn record(&mut self, label: &str, entry: Entry) {
-        let Some(t) = self.transcripts.iter_mut().find(|t| t.label == label) else {
-            return;
-        };
-        if let Entry::ToolOutput { .. } = entry {
-            Entry::finish_tool(&mut t.log, None);
-        }
-        match (t.log.last_mut(), entry) {
-            (Some(Entry::Assistant(s)), Entry::Assistant(delta)) => s.push_str(&delta),
-            (_, e) => t.log.push(e),
+    fn child_event(&mut self, ev: AgentEvent, background: bool) {
+        match ev {
+            AgentEvent::ChildStarted { execution, task }
+                if execution.id.generation == self.executions.generation
+                    && execution.background == background
+                    && (!background
+                        || self.background_runs.iter().any(|b| b.id == execution.id)) =>
+            {
+                self.sidebar.start(execution, task)
+            }
+            AgentEvent::ChildFinished {
+                id,
+                outcome,
+                truncated,
+                explanation,
+            } if self.valid_child(id, background) => {
+                self.sidebar.finish(id, outcome, truncated, explanation)
+            }
+            AgentEvent::ChildEvent { id, event } if self.valid_child(id, background) => {
+                self.sidebar.event(id, &event);
+                match *event {
+                    AgentEvent::Approve {
+                        name,
+                        arguments,
+                        agent,
+                        reply,
+                    } => self.ask(name, arguments, agent, reply, background, Some(id)),
+                    AgentEvent::Metrics(stats) => self.push_metrics(*stats),
+                    AgentEvent::RequestStarted(stats) => {
+                        self.record_request("request_started", *stats)
+                    }
+                    AgentEvent::Diagnostic(meta) => self.record_diagnostic(meta),
+                    AgentEvent::ToolStart { ref name, .. } if background => {
+                        if let Some(b) = self.background_runs.iter_mut().find(|b| b.id == id) {
+                            b.tool = Some(name.clone());
+                        }
+                    }
+                    ev @ (AgentEvent::ToolStart { .. } | AgentEvent::ToolResult { .. })
+                        if !background =>
+                    {
+                        self.on_agent_event(self.run_id, ev)
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 
-    fn drop_transcripts(&mut self, ended: impl Fn(&Transcript) -> bool) {
-        self.transcripts.retain(|t| !ended(t));
-        if let Some(v) = &self.view
-            && !self.transcripts.iter().any(|t| &t.label == v)
+    fn valid_child(&self, id: ExecutionId, background: bool) -> bool {
+        id.generation == self.executions.generation
+            && self
+                .sidebar
+                .get(id)
+                .is_some_and(|r| r.state.live() && r.execution.background == background)
+    }
+
+    pub fn acknowledge_approval(&mut self, id: u64) {
+        if let Some(a) = self
+            .approval
+            .front_mut()
+            .filter(|a| a.presentation_id == id)
         {
-            let msg = format!("agent {v} ended");
-            self.set_view(None);
-            self.notify(FlashKind::Info, msg);
+            a.presented = true;
         }
     }
 
-    /// The viewed transcript and its position among them, newest first.
-    pub fn viewed(&self) -> Option<(usize, &Transcript)> {
-        let v = self.view.as_ref()?;
-        let i = self.transcripts.iter().position(|t| &t.label == v)?;
-        Some((self.transcripts.len() - i, &self.transcripts[i]))
-    }
-
-    /// Steps through closed → newest subagent → … → oldest → closed.
-    fn cycle_view(&mut self) {
-        let n = self.transcripts.len();
-        let pos = self.viewed().map_or(0, |(pos, _)| pos);
-        let next = (pos + 1) % (n + 1);
-        let view = (next > 0).then(|| self.transcripts[n - next].label.clone());
-        self.set_view(view);
-    }
-
-    fn set_view(&mut self, view: Option<String>) {
-        // Opening or closing the pane rewraps the log, so a selection would point elsewhere.
-        if view.is_some() != self.view.is_some() {
-            self.selection = None;
+    fn restore_editor(&mut self) {
+        if self.approval.is_empty()
+            && let Some((input, cursor, recall, completion)) = self.parked_editor.take()
+        {
+            self.input = input;
+            self.cursor = cursor;
+            self.recall = recall;
+            self.completion = completion;
         }
-        self.view = view;
     }
 
     fn record_diagnostic(&mut self, mut meta: Value) {
@@ -1288,21 +1355,37 @@ impl App {
         agent: Option<String>,
         reply: oneshot::Sender<Answer>,
         background: bool,
+        execution: Option<ExecutionId>,
     ) {
         // In a `/plan` turn a change is asked about even when its tool was answered "always".
         let plan = !background && self.access == Access::Plan && self.tools.is_mutating(&name);
         if self.always.contains(&name) && !plan {
+            self.sidebar.approval(execution, false);
             let _ = reply.send(Answer::Yes);
             return;
         }
-        self.scroll = 0;
+        if self.parked_editor.is_none() {
+            self.parked_editor = Some((
+                std::mem::take(&mut self.input),
+                self.cursor,
+                self.recall.take(),
+                self.completion,
+            ));
+            self.cursor = 0;
+            self.completion = 0;
+        }
+        self.sidebar.approval(execution, true);
+        self.approval_serial += 1;
         self.approval.push_back(Approval {
             reply,
             name,
             arguments,
             agent,
             background,
-            choice: 0,
+            choice: (!self.sidebar.is_open()).then_some(0),
+            presentation_id: self.approval_serial,
+            presented: false,
+            execution,
         });
     }
 
@@ -1310,8 +1393,12 @@ impl App {
     fn stop_background(&mut self) {
         self.background.cancel();
         self.background_runs.clear();
-        self.drop_transcripts(|t| t.background);
-        self.approval.retain(|a| !a.background);
+        self.background_started.clear();
+        self.executions.generation += 1;
+        self.run_id += 1;
+        self.sidebar.reset();
+        self.approval.clear();
+        self.restore_editor();
     }
 
     fn start_run(&mut self) {
@@ -1363,6 +1450,7 @@ impl App {
     fn new_run(&mut self) -> Option<Run> {
         let active = self.active.as_ref()?;
         let run = Run {
+            executions: self.executions.clone(),
             provider: active.provider.clone(),
             model: active.model.clone(),
             access: self.access,
@@ -1404,9 +1492,16 @@ impl App {
             self.session_request += 1;
         }
         Entry::finish_tools(&mut self.log);
+        let old_approval = self.approval.front().map(|a| a.presentation_id);
         self.approval.retain(|a| a.background);
+        if old_approval != self.approval.front().map(|a| a.presentation_id) {
+            self.input.clear();
+            self.cursor = 0;
+            self.recall = None;
+        }
+        self.restore_editor();
         self.log.retain(|e| e.agent().is_none());
-        self.drop_transcripts(|t| !t.background);
+        self.sidebar.interrupt_foreground();
         self.access = Access::Full;
         if let Some(h) = self.running.take() {
             h.abort();
@@ -1415,28 +1510,41 @@ impl App {
             self.run_id += 1;
             self.push_log(Entry::Info("interrupted".into()));
         }
-        // Hand queued messages back for editing rather than running them after an interrupt.
+        // A surviving background approval keeps its reason editor. Return queued messages
+        // to the parked conversation editor, never concatenate them with a decline reason.
         if !self.queued.is_empty() {
             let mut parts: Vec<String> = self.queued.drain(..).collect();
-            if !self.input.is_empty() {
-                parts.push(std::mem::take(&mut self.input));
+            if let Some((input, cursor, recall, completion)) = &mut self.parked_editor {
+                if !input.is_empty() {
+                    parts.push(std::mem::take(input));
+                }
+                *input = parts.join("\n");
+                *cursor = input.chars().count();
+                *recall = None;
+                *completion = 0;
+            } else {
+                if !self.input.is_empty() {
+                    parts.push(std::mem::take(&mut self.input));
+                }
+                self.input = parts.join("\n");
+                self.cursor = self.input.chars().count();
             }
-            self.input = parts.join("\n");
-            self.cursor = self.input.chars().count();
         }
     }
 
     /// Declining sends the typed input along as the reason.
     fn answer(&mut self, a: Approval) {
+        self.sidebar.approval(a.execution, false);
         let answer = match a.choice {
-            0 => Answer::Yes,
-            1 => {
+            Some(0) => Answer::Yes,
+            Some(1) => {
                 // Parallel subagents may be waiting on the same tool.
                 let (same, rest) = std::mem::take(&mut self.approval)
                     .into_iter()
                     .partition(|q| q.name == a.name);
                 self.approval = rest;
                 for q in same {
+                    self.sidebar.approval(q.execution, false);
                     let _ = q.reply.send(Answer::Yes);
                 }
                 self.always.insert(a.name);
@@ -1450,6 +1558,9 @@ impl App {
             }
         };
         let _ = a.reply.send(answer);
+        self.input.clear();
+        self.cursor = 0;
+        self.restore_editor();
     }
 
     fn command(&mut self, cmd: Command) {
@@ -1526,7 +1637,9 @@ impl App {
             }
             Command::Mcp => {
                 let msg = self.mcp_status();
-                self.log.push(Entry::Info(msg));
+                self.sidebar.update_mcp(msg);
+                self.sidebar.open_mcp();
+                self.selection = None;
             }
             Command::Lsp => {
                 self.log.push(Entry::Info(self.tools.lsp_status()));
@@ -1535,10 +1648,10 @@ impl App {
                 let msg = self.skills_status();
                 self.log.push(Entry::Info(msg));
             }
-            Command::Agents if self.transcripts.is_empty() => self.log.push(Entry::Info(
-                "no running subagents; /agents list shows the defined ones".into(),
-            )),
-            Command::Agents => self.cycle_view(),
+            Command::Agents => {
+                self.sidebar.agents();
+                self.selection = None;
+            }
             Command::AgentsList => {
                 let msg = self.agents_status();
                 self.log.push(Entry::Info(msg));
@@ -1625,6 +1738,10 @@ impl App {
             return;
         }
         match ev {
+            ev @ (AgentEvent::ChildStarted { .. }
+            | AgentEvent::ChildEvent { .. }
+            | AgentEvent::ChildFinished { .. }) => self.child_event(ev, false),
+            AgentEvent::RetryFinished { .. } => {}
             AgentEvent::TextDelta(t) => {
                 self.set_phase(Phase::Writing);
                 match self.log.last_mut() {
@@ -1642,18 +1759,8 @@ impl App {
                     Some(a) => format!("{a}: {name}"),
                     None => name.clone(),
                 }));
-                // Only a subagent's latest call is shown, with its error if it fails.
                 if let Some(a) = &agent {
                     self.log.retain(|e| e.agent() != Some(a));
-                    self.record(
-                        a,
-                        Entry::Tool {
-                            name: name.clone(),
-                            arguments: arguments.clone(),
-                            agent: None,
-                            status: ToolStatus::Running,
-                        },
-                    );
                 }
                 self.push_log(Entry::Tool {
                     name,
@@ -1673,20 +1780,8 @@ impl App {
                     Some(a) => Phase::Running(a.clone()),
                     None => Phase::Waiting,
                 });
-                // A result of the main agent's call: any subagents it ran are done.
-                match &agent {
-                    None => {
-                        self.log.retain(|e| e.agent().is_none());
-                        self.drop_transcripts(|t| !t.background);
-                    }
-                    Some(a) => self.record(
-                        a,
-                        Entry::ToolOutput {
-                            text: output.clone(),
-                            is_error,
-                            agent: None,
-                        },
-                    ),
+                if agent.is_none() {
+                    self.log.retain(|e| e.agent().is_none());
                 }
                 if is_error {
                     self.push_log(Entry::ToolOutput {
@@ -1756,14 +1851,8 @@ impl App {
                 arguments,
                 agent,
                 reply,
-            } => self.ask(name, arguments, agent, reply, false),
-            AgentEvent::SubagentStarted { agent, task } => self.transcripts.push(Transcript {
-                label: agent,
-                log: vec![Entry::User(task)].into(),
-                background: false,
-            }),
-            AgentEvent::SubagentText { agent, text } => self.record(&agent, Entry::Assistant(text)),
-            AgentEvent::Retrying { reason, delay } => self.set_phase(Phase::Retrying {
+            } => self.ask(name, arguments, agent, reply, false, None),
+            AgentEvent::Retrying { reason, delay, .. } => self.set_phase(Phase::Retrying {
                 reason,
                 until: Instant::now() + delay,
             }),
@@ -1776,7 +1865,7 @@ impl App {
                 self.running = None;
                 self.access = Access::Full;
                 self.location.refresh();
-                self.drop_transcripts(|t| !t.background);
+
                 if self.context_blocked {
                     self.compacting = false;
                     return;
@@ -1839,6 +1928,7 @@ impl App {
             .map(Vec::len)
             .sum();
         self.mcp = Some(status);
+        self.sidebar.update_mcp(self.mcp_status());
         if total == 0 {
             return;
         }
@@ -1996,8 +2086,14 @@ impl App {
         if blocks.is_empty() {
             blocks.push("agents: none".into());
         }
-        if !self.transcripts.is_empty() {
-            let running: Vec<&str> = self.transcripts.iter().map(|t| t.label.as_str()).collect();
+        if self.sidebar.records.iter().any(|r| r.state.live()) {
+            let running: Vec<&str> = self
+                .sidebar
+                .records
+                .iter()
+                .filter(|r| r.state.live())
+                .map(|r| r.execution.label.as_str())
+                .collect();
             blocks.insert(0, format!("running: {}", running.join(", ")));
         }
         let mut out = blocks.join("\n\n");
@@ -2067,6 +2163,583 @@ fn latin_shortcut(mut key: KeyEvent) -> KeyEvent {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn test_app(name: &str) -> (App, std::path::PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("xarness-sidebar-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let skills = Arc::new(Skills::default());
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (bg, _) = tokio::sync::mpsc::unbounded_channel();
+        let (map, _) = tokio::sync::mpsc::unbounded_channel();
+        (
+            App::new(
+                serde_json::from_str("{}").unwrap(),
+                ToolRegistry::new(root.clone(), skills.clone()),
+                skills,
+                tx,
+                bg,
+                map,
+                false,
+            )
+            .unwrap(),
+            root,
+        )
+    }
+
+    fn child(app: &mut App, label: &str, background: bool) -> ExecutionId {
+        let execution = app.executions.allocate(label.into(), background);
+        let id = execution.id;
+        if background {
+            app.on_background(BackgroundEvent::Started {
+                execution: execution.clone(),
+            });
+        }
+        let event = AgentEvent::ChildStarted {
+            execution,
+            task: "inspect the whole task".into(),
+        };
+        if background {
+            app.on_background(BackgroundEvent::Event(event));
+        } else {
+            app.on_agent_event(app.run_id, event);
+        }
+        id
+    }
+
+    fn present(app: &mut App, width: u16, height: u16) -> (ratatui::buffer::Buffer, Option<u64>) {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut id = None;
+        terminal
+            .draw(|f| {
+                id = super::super::ui::draw(f, app, Instant::now());
+            })
+            .unwrap();
+        (terminal.backend().buffer().clone(), id)
+    }
+
+    #[tokio::test]
+    async fn inspection_owns_keys_paste_and_scroll_without_model_messages() {
+        let (mut app, root) = test_app("input");
+        app.log.push(Entry::Info("conversation\n".repeat(100)));
+        assert!(!app.sidebar.is_open());
+        key(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.input, "o");
+        app.input = "/agents".into();
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.sidebar.screen, Screen::AgentList);
+        assert!(app.history.is_empty());
+        let a = child(&mut app, "worker", false);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.sidebar.screen, Screen::AgentOutput(a));
+        app.on_agent_event(
+            app.run_id,
+            AgentEvent::ChildEvent {
+                id: a,
+                event: Box::new(AgentEvent::TextDelta("line\n\n".repeat(100))),
+            },
+        );
+        present(&mut app, 120, 35);
+        let main_top = app.main_view.top;
+        key(&mut app, KeyCode::PageUp);
+        let output_top = app.sidebar.get(a).unwrap().viewport.top;
+        key(&mut app, KeyCode::Char('x'));
+        app.on_term_event(Event::Paste("unrelated\nmessage".into()));
+        key(&mut app, KeyCode::Enter);
+        assert!(app.input.is_empty());
+        assert!(app.history.is_empty());
+        assert_eq!(app.main_view.top, main_top);
+        let side_point = app.sidebar.area;
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: side_point.x,
+            row: side_point.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.sidebar.get(a).unwrap().viewport.top < output_top);
+        let before = app.sidebar.get(a).unwrap().viewport.top;
+        app.on_agent_event(
+            app.run_id,
+            AgentEvent::ChildEvent {
+                id: a,
+                event: Box::new(AgentEvent::TextDelta("more\n\n".repeat(10))),
+            },
+        );
+        present(&mut app, 120, 35);
+        assert_eq!(app.sidebar.get(a).unwrap().viewport.top, before);
+        assert!(app.sidebar.get(a).unwrap().viewport.unseen > 0);
+        key(&mut app, KeyCode::Char('/'));
+        for ch in "mcp".chars() {
+            key(&mut app, KeyCode::Char(ch));
+        }
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.sidebar.screen, Screen::Mcp);
+        app.on_agent_event(
+            app.run_id,
+            AgentEvent::ChildFinished {
+                id: a,
+                outcome: agent::TerminalOutcome::Completed,
+                truncated: false,
+                explanation: None,
+            },
+        );
+        key(&mut app, KeyCode::Char('/'));
+        for ch in "agents".chars() {
+            key(&mut app, KeyCode::Char(ch));
+        }
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.sidebar.screen, Screen::AgentOutput(a));
+        assert_eq!(app.sidebar.get(a).unwrap().viewport.top, before);
+        key(&mut app, KeyCode::Char('/'));
+        key(&mut app, KeyCode::Char('h'));
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.sidebar.is_open());
+        assert_eq!(app.input, "/h");
+        assert!(app.sidebar.records.is_empty());
+        assert!(app.history.is_empty());
+        assert!(app.queued.is_empty());
+        app.writer.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn approvals_require_a_presented_frame_and_deliberate_choice_restore_command() {
+        let (mut app, root) = test_app("approval");
+        let a = child(&mut app, "worker", false);
+        app.command(Command::Agents);
+        key(&mut app, KeyCode::Char('/'));
+        key(&mut app, KeyCode::Char('m'));
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        app.ask(
+            "run".into(),
+            "{}".into(),
+            Some("worker".into()),
+            tx1,
+            false,
+            Some(a),
+        );
+        app.ask("write_file".into(), "{}".into(), None, tx2, false, None);
+        let first = app.approval().unwrap().presentation_id;
+        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.approval().unwrap().choice, None);
+        let (_, drawn) = present(&mut app, 120, 35);
+        assert_eq!(drawn, Some(first));
+        // Drawing in memory alone cannot arm the approval.
+        assert!(!app.approval().unwrap().presented);
+        app.acknowledge_approval(first + 1);
+        assert!(!app.approval().unwrap().presented);
+        app.acknowledge_approval(first);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.approval.len(), 2);
+        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(rx1.await.unwrap(), Answer::Yes));
+        assert_eq!(
+            app.sidebar.get(a).unwrap().state,
+            super::super::sidebar::State::Running
+        );
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.approval.len(), 1);
+        let second = app.approval().unwrap().presentation_id;
+        app.acknowledge_approval(first);
+        assert!(!app.approval().unwrap().presented);
+        present(&mut app, 80, 24);
+        app.acknowledge_approval(second);
+        key(&mut app, KeyCode::Left);
+        for ch in "try another path".chars() {
+            key(&mut app, KeyCode::Char(ch));
+        }
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(rx2.await.unwrap(), Answer::No(Some(s)) if s == "try another path"));
+        assert_eq!(app.input, "/m");
+        assert_eq!(app.cursor, 2);
+        assert!(app.sent.is_empty());
+        assert!(app.sidebar.command_entry);
+        assert!(app.sidebar.is_open());
+        app.writer.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn automatic_and_session_allow_release_waiting_execution_states() {
+        let (mut app, root) = test_app("allow");
+        let a = child(&mut app, "a", false);
+        let b = child(&mut app, "b", true);
+        app.command(Command::Agents);
+        let (ta, ra) = oneshot::channel();
+        let (tb, rb) = oneshot::channel();
+        app.ask(
+            "run".into(),
+            "{}".into(),
+            Some("a".into()),
+            ta,
+            false,
+            Some(a),
+        );
+        app.ask(
+            "run".into(),
+            "{}".into(),
+            Some("b".into()),
+            tb,
+            true,
+            Some(b),
+        );
+        let id = app.approval().unwrap().presentation_id;
+        present(&mut app, 100, 30);
+        app.acknowledge_approval(id);
+        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(ra.await.unwrap(), Answer::Yes));
+        assert!(matches!(rb.await.unwrap(), Answer::Yes));
+        for id in [a, b] {
+            assert_eq!(
+                app.sidebar.get(id).unwrap().state,
+                super::super::sidebar::State::Running
+            );
+        }
+        let (tx, rx) = oneshot::channel();
+        app.ask(
+            "run".into(),
+            "{}".into(),
+            Some("a".into()),
+            tx,
+            false,
+            Some(a),
+        );
+        assert!(matches!(rx.await.unwrap(), Answer::Yes));
+        assert!(app.approval.is_empty());
+        app.writer.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_rejects_all_departing_session_events_but_interrupt_keeps_background() {
+        let (mut app, root) = test_app("reset");
+        let foreground = child(&mut app, "fg", false);
+        let background = child(&mut app, "bg", true);
+        let old_scope = app.executions.clone();
+        let old_run = app.run_id;
+        app.command(Command::Agents);
+        app.sidebar.open(foreground);
+        app.sidebar.open(background);
+        app.running = Some(tokio::spawn(std::future::pending()));
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.sidebar.get(foreground).unwrap().state,
+            super::super::sidebar::State::Terminal(agent::TerminalOutcome::Interrupted)
+        );
+        assert!(app.sidebar.get(background).unwrap().state.live());
+        assert_eq!(app.background_runs.len(), 1);
+        let before_clear = app.run_id;
+        app.command(Command::Clear);
+        app.on_agent_event(
+            before_clear,
+            AgentEvent::Commit {
+                messages: vec![Message::User("stale commit".into())],
+            },
+        );
+        let generation = app.executions.generation;
+        let late = old_scope.allocate("queued-start".into(), true);
+        app.on_background(BackgroundEvent::Started {
+            execution: late.clone(),
+        });
+        app.on_background(BackgroundEvent::Event(AgentEvent::ChildStarted {
+            execution: late.clone(),
+            task: "old".into(),
+        }));
+        let (tx, mut rx) = oneshot::channel();
+        for event in [
+            AgentEvent::TextDelta("old".into()),
+            AgentEvent::ToolResult {
+                output: "old".into(),
+                is_error: false,
+                agent: Some("bg".into()),
+            },
+            AgentEvent::Approve {
+                name: "run".into(),
+                arguments: "{}".into(),
+                agent: Some("bg".into()),
+                reply: tx,
+            },
+        ] {
+            app.on_background(BackgroundEvent::Event(AgentEvent::ChildEvent {
+                id: background,
+                event: Box::new(event),
+            }));
+        }
+        app.on_background(BackgroundEvent::Event(AgentEvent::ChildFinished {
+            id: background,
+            outcome: agent::TerminalOutcome::Completed,
+            truncated: false,
+            explanation: None,
+        }));
+        app.on_background(BackgroundEvent::Finished {
+            id: background,
+            label: "bg".into(),
+            report: "stale report".into(),
+        });
+        app.on_agent_event(
+            old_run,
+            AgentEvent::ChildStarted {
+                execution: old_scope.allocate("fg".into(), false),
+                task: "old".into(),
+            },
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(app.approval.is_empty());
+        assert!(app.sidebar.records.is_empty());
+        assert!(app.background_runs.is_empty());
+        assert!(app.notices.is_empty());
+        assert!(app.history.is_empty());
+        app.loaded_session(Err(std::io::Error::other("failed resume")));
+        assert_eq!(app.executions.generation, generation);
+        app.loaded_session(Ok((Session::new(&root), Vec::new(), Shown::default())));
+        assert!(app.executions.generation > generation);
+        app.on_background(BackgroundEvent::Started { execution: late });
+        assert!(app.background_runs.is_empty());
+        app.writer.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sidebar_geometry_and_clicks_follow_wide_narrow_and_short_layouts() {
+        let (mut app, root) = test_app("geometry");
+        let a = child(&mut app, &"long-label".repeat(20), false);
+        let b = child(&mut app, "second", false);
+        app.command(Command::Agents);
+        let (buf, _) = present(&mut app, 120, 35);
+        let text = buf.content.iter().map(|c| c.symbol()).collect::<String>();
+        assert!(text.contains("Esc close"));
+        assert!(app.sidebar.area.x > app.log_area.x);
+        assert_eq!(app.sidebar.hits.len(), 2);
+        let hit = app.sidebar.hits.iter().find(|(_, id)| *id == a).unwrap().0;
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.x,
+            row: hit.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.sidebar.screen, Screen::AgentOutput(a));
+        app.on_agent_event(
+            app.run_id,
+            AgentEvent::ChildFinished {
+                id: a,
+                outcome: agent::TerminalOutcome::Completed,
+                truncated: true,
+                explanation: Some("cut off".into()),
+            },
+        );
+        let (buf, _) = present(&mut app, 90, 40);
+        assert!(app.sidebar.area.y > app.log_area.y);
+        let text = buf.content.iter().map(|c| c.symbol()).collect::<String>();
+        assert!(text.contains("Esc close"));
+        key(&mut app, KeyCode::Left);
+        assert_eq!(app.sidebar.screen, Screen::AgentList);
+        assert_eq!(app.sidebar.selected, Some(a));
+        key(&mut app, KeyCode::Home);
+        assert_eq!(app.sidebar.selected, Some(b));
+        for (width, height) in [(12, 4), (1, 1), (80, 24)] {
+            present(&mut app, width, height);
+        }
+        app.command(Command::Mcp);
+        let (buf, _) = present(&mut app, 120, 35);
+        let text = buf.content.iter().map(|c| c.symbol()).collect::<String>();
+        assert!(text.contains("mcp:") || text.contains("MCP"));
+        app.writer.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupt_returns_queue_to_parked_editor_without_mixing_approval_reasons() {
+        let (mut app, root) = test_app("interrupt-approval");
+        let a = child(&mut app, "foreground", false);
+        let b = child(&mut app, "background", true);
+        app.command(Command::Agents);
+        app.sidebar.open(a);
+        app.sidebar.open(b);
+        key(&mut app, KeyCode::Char('/'));
+        key(&mut app, KeyCode::Char('m'));
+        let (fg, fg_reply) = oneshot::channel();
+        let (bg, bg_reply) = oneshot::channel();
+        app.ask(
+            "run".into(),
+            "{}".into(),
+            Some("foreground".into()),
+            fg,
+            false,
+            Some(a),
+        );
+        app.ask(
+            "run".into(),
+            "{}".into(),
+            Some("background".into()),
+            bg,
+            true,
+            Some(b),
+        );
+        app.input = "foreground decline reason".into();
+        app.cursor = app.input.chars().count();
+        app.queued.push_back("queued task".into());
+        app.running = Some(tokio::spawn(std::future::pending()));
+        key(&mut app, KeyCode::Esc);
+        assert!(fg_reply.await.is_err());
+        assert_eq!(app.approval.len(), 1);
+        assert!(app.input.is_empty());
+        assert_eq!(app.parked_editor.as_ref().unwrap().0, "queued task\n/m");
+        assert_eq!(
+            app.sidebar.get(a).unwrap().state,
+            super::super::sidebar::State::Terminal(agent::TerminalOutcome::Interrupted)
+        );
+        assert_eq!(
+            app.sidebar.get(b).unwrap().state,
+            super::super::sidebar::State::AwaitingApproval
+        );
+        let (_, presented) = present(&mut app, 120, 35);
+        app.acknowledge_approval(presented.unwrap());
+        key(&mut app, KeyCode::Left);
+        app.on_term_event(Event::Paste("background decline reason".into()));
+        key(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(bg_reply.await.unwrap(), Answer::No(Some(s)) if s == "background decline reason")
+        );
+        assert_eq!(
+            app.sidebar.get(b).unwrap().state,
+            super::super::sidebar::State::Running
+        );
+        assert_eq!(app.input, "queued task\n/m");
+        assert!(app.history.is_empty());
+        assert!(app.queued.is_empty());
+        app.writer.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_report_survives_uninspected_completion_and_is_delivered_once() {
+        let (mut app, root) = test_app("report");
+        let id = child(&mut app, "background", true);
+        app.running = Some(tokio::spawn(std::future::pending()));
+        app.on_background(BackgroundEvent::Event(AgentEvent::ChildFinished {
+            id,
+            outcome: agent::TerminalOutcome::Completed,
+            truncated: false,
+            explanation: None,
+        }));
+        assert!(app.sidebar.get(id).is_none());
+        assert_eq!(app.background_runs.len(), 1);
+        for _ in 0..2 {
+            app.on_background(BackgroundEvent::Finished {
+                id,
+                label: "background".into(),
+                report: "single report".into(),
+            });
+        }
+        assert_eq!(app.notices.len(), 1);
+        assert!(app.history.is_empty());
+        assert!(app.background_runs.is_empty());
+        app.interrupt();
+        app.writer.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_projects_existing_pending_disabled_error_and_tool_information_only() {
+        let (mut app, root) = test_app("mcp");
+        let initial_log = app.log.prepare(80).text.to_string();
+        app.command(Command::Mcp);
+        assert_eq!(
+            app.sidebar.mcp.prepare(80).text.to_string().trim(),
+            "mcp: no servers configured"
+        );
+        app.config.mcp =
+            serde_json::from_value(serde_json::json!({"fixture":{"command":"unused"}})).unwrap();
+        app.command(Command::Mcp);
+        assert!(
+            app.sidebar
+                .mcp
+                .prepare(80)
+                .text
+                .to_string()
+                .contains("connecting")
+        );
+        app.on_mcp(Vec::new());
+        assert!(
+            app.sidebar
+                .mcp
+                .prepare(80)
+                .text
+                .to_string()
+                .contains("all servers disabled")
+        );
+        app.on_mcp(vec![(
+            "fixture".into(),
+            Err(anyhow::anyhow!("fixture error")),
+        )]);
+        assert!(
+            app.sidebar
+                .mcp
+                .prepare(80)
+                .text
+                .to_string()
+                .contains("failed: fixture error")
+        );
+        app.mcp = Some(vec![
+            ("zero".into(), Ok(Vec::new())),
+            (
+                "populated".into(),
+                Ok(vec![ToolSpec {
+                    name: "server__tool".into(),
+                    description: "full description".into(),
+                    parameters: serde_json::json!({}),
+                }]),
+            ),
+        ]);
+        let existing = app.mcp_status();
+        app.command(Command::Mcp);
+        let text = app.sidebar.mcp.prepare(80).text.to_string();
+        assert!(text.contains("zero: 0 tools"));
+        assert!(text.contains("server__tool"));
+        assert!(text.contains("full description"));
+        app.command(Command::Agents);
+        app.command(Command::Mcp);
+        assert_eq!(app.mcp_status(), existing);
+        assert!(app.history.is_empty());
+        assert_eq!(app.log.prepare(80).text.to_string(), initial_log);
+        app.writer.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn long_selection_copy_uses_logical_rows_and_tiny_resize_preserves_main_anchor() {
+        let (mut app, root) = test_app("long-main");
+        app.log.clear();
+        app.log.push(Entry::Info(
+            (0..70000).map(|i| format!("row-{i}\n")).collect(),
+        ));
+        let selection = Selection {
+            anchor: (65536, 0),
+            head: (65538, 11),
+            dragged: true,
+        };
+        let copied = super::super::ui::selected_text(&mut app.log.prepare(30), 30, selection);
+        assert_eq!(copied, "row-65536\nrow-65537\nrow-65538");
+        present(&mut app, 120, 35);
+        key(&mut app, KeyCode::PageUp);
+        present(&mut app, 120, 35);
+        let top = app.main_view.top;
+        present(&mut app, 0, 0);
+        present(&mut app, 120, 35);
+        assert_eq!(app.main_view.top, top);
+        app.writer.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     async fn flush_session(app: &mut App) {
         app.writer.flush().await.unwrap();
@@ -2356,16 +3029,14 @@ mod path_tests {
     #[test]
     fn copying_cached_wrapped_markdown_matches_visible_text() {
         let log = Log::from(vec![Entry::Assistant("**hello** world".into())]);
-        let rendered = log.prepare(5);
-        let paragraph = ratatui::widgets::Paragraph::new(rendered.text.clone())
-            .wrap(ratatui::widgets::Wrap { trim: false });
+        let mut rendered = log.prepare(5);
         let selection = Selection {
             anchor: (0, 0),
             head: (1, 4),
             dragged: true,
         };
         assert_eq!(
-            super::super::ui::selected_text(&paragraph, 5, selection),
+            super::super::ui::selected_text(&mut rendered, 5, selection),
             "hello\nworld"
         );
     }
@@ -2395,7 +3066,9 @@ mod path_tests {
         let start = tokio::time::Instant::now();
         let mut frames = Frames::new(start);
         terminal
-            .draw(|f| ui::draw(f, &mut app, start.into_std()))
+            .draw(|f| {
+                ui::draw(f, &mut app, start.into_std());
+            })
             .unwrap();
         frames.drawn(start);
         // A burst of reasoning and text must not require a draw to process keys.
@@ -2424,29 +3097,37 @@ mod path_tests {
         let next = start + Duration::from_millis(34);
         assert!(frames.due(next, true));
         terminal
-            .draw(|f| ui::draw(f, &mut app, next.into_std()))
+            .draw(|f| {
+                ui::draw(f, &mut app, next.into_std());
+            })
             .unwrap();
         assert!(app.log_total > 30);
         app.on_agent_event(
             app.run_id,
-            AgentEvent::SubagentStarted {
-                agent: "worker".into(),
+            AgentEvent::ChildStarted {
+                execution: app.executions.allocate("worker".into(), false),
                 task: "inspect".into(),
             },
         );
-        app.set_view(Some("worker".into()));
+        app.sidebar.agents();
         terminal
-            .draw(|f| ui::draw(f, &mut app, next.into_std()))
+            .draw(|f| {
+                ui::draw(f, &mut app, next.into_std());
+            })
             .unwrap();
         assert!(app.log_area.width < 120);
-        app.set_view(None);
+        app.sidebar.close();
         terminal
-            .draw(|f| ui::draw(f, &mut app, next.into_std()))
+            .draw(|f| {
+                ui::draw(f, &mut app, next.into_std());
+            })
             .unwrap();
         assert_eq!(app.log_area.width, 120);
         app.on_agent_event(app.run_id, AgentEvent::Finished);
         terminal
-            .draw(|f| ui::draw(f, &mut app, next.into_std()))
+            .draw(|f| {
+                ui::draw(f, &mut app, next.into_std());
+            })
             .unwrap();
         assert!(!app.is_running());
         std::fs::remove_dir_all(root).unwrap();

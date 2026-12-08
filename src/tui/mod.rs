@@ -6,6 +6,7 @@ mod log;
 mod markdown;
 mod paths;
 mod render;
+mod sidebar;
 mod ui;
 
 use std::sync::Arc;
@@ -106,13 +107,19 @@ async fn event_loop(
                 app.on_tick(now);
                 // Present a complete frame at once. In terminals with synchronized updates,
                 // scrolling log changes cannot be displayed halfway through repainting input.
+                let mut presented = None;
                 std::io::stdout().sync_update(|_| -> std::io::Result<()> {
                     if std::mem::take(&mut app.redraw) {
                         terminal.clear()?;
                     }
-                    terminal.draw(|f| ui::draw(f, &mut app, now))?;
+                    terminal.draw(|f| {
+                        presented = ui::draw(f, &mut app, now);
+                    })?;
                     Ok(())
                 })??;
+                if let Some(id) = presented {
+                    app.acknowledge_approval(id);
+                }
                 frames.drawn(tokio::time::Instant::now());
             }
             let animated = app.is_running() || app.has_background() || app.flash().is_some();

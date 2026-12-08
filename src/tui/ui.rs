@@ -1,15 +1,18 @@
 use std::time::Instant;
 
 use ratatui::Frame;
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use super::app::{APPROVAL_OPTIONS, App, Approval, Entry, FlashKind, Phase, Selection, ToolStatus};
-use super::markdown;
+use super::{
+    markdown,
+    sidebar::{Screen, Sidebar},
+};
 use crate::domain::message::Access;
 
 const TOOL_OUTPUT_PREVIEW: usize = 8;
@@ -36,9 +39,24 @@ const NEWLINE_MARK: &str = " ↵ ";
 const UNSEEN_MARK: &str = "↓";
 const OK_MARK: &str = "✓";
 
-pub fn draw(f: &mut Frame, app: &mut App, now: Instant) {
-    let width = f.area().width.saturating_sub(2).max(1) as usize;
-    let (rows, cur_row, cur_col) = input_lines(&app.input, app.cursor, width);
+pub fn draw(f: &mut Frame, app: &mut App, now: Instant) -> Option<u64> {
+    let prompt = if app.approval().is_some() {
+        "Reason: "
+    } else {
+        PROMPT
+    };
+    let width = (f.area().width as usize)
+        .saturating_sub(prompt.width())
+        .max(1);
+    let inspecting =
+        app.sidebar.is_open() && !app.sidebar.command_entry && app.approval().is_none();
+    let input = if inspecting {
+        "Esc close to write · / command"
+    } else {
+        &app.input
+    };
+    let (rows, cur_row, cur_col) =
+        input_lines(input, if inspecting { 0 } else { app.cursor }, width);
     let input_rows = rows.len().clamp(1, MAX_INPUT_ROWS);
     let accent = match app.access {
         Access::Plan => Color::Cyan,
@@ -55,53 +73,49 @@ pub fn draw(f: &mut Frame, app: &mut App, now: Instant) {
         Constraint::Length(1),
     ])
     .areas(f.area());
-    let log_area = match app.viewed() {
-        Some((pos, t)) => {
-            let side = log_area.width >= SIDE_PANE_MIN_WIDTH;
-            let [main, pane] = if side {
-                Layout::horizontal([Constraint::Min(1), Constraint::Percentage(PANE_SHARE_PCT)])
-                    .areas(log_area)
-            } else {
-                Layout::vertical([Constraint::Min(1), Constraint::Percentage(PANE_SHARE_PCT)])
-                    .areas(log_area)
-            };
-            let title = format!(
-                " {AGENT_MARK} {} ({pos}/{}) · /agents next · Esc close ",
-                t.label,
-                app.transcripts.len()
-            );
-            transcript_pane(f, pane, &t.log, side, title);
-            main
-        }
-        None => log_area,
+    let log_area = if app.sidebar.is_open() {
+        let side = log_area.width >= SIDE_PANE_MIN_WIDTH;
+        let [main, pane] = if side {
+            Layout::horizontal([Constraint::Min(1), Constraint::Percentage(PANE_SHARE_PCT)])
+                .areas(log_area)
+        } else {
+            Layout::vertical([Constraint::Min(1), Constraint::Percentage(PANE_SHARE_PCT)])
+                .areas(log_area)
+        };
+        sidebar_pane(f, pane, &mut app.sidebar, side, now);
+        main
+    } else {
+        log_area
     };
 
-    let mut log = app.log.prepare(log_area.width);
-    let total = log.total;
-    if app.scroll > 0 {
-        // `scroll` counts from the bottom, so growth would push the viewed lines up.
-        let grown = total as i64 - app.log_total as i64;
-        app.scroll = (app.scroll as i64 + grown).clamp(0, u16::MAX as i64) as u16;
-        app.unseen += grown.max(0) as usize;
+    if app.scroll == 0 {
+        app.main_view.end();
     } else {
-        app.unseen = 0;
+        let old_max = app.main_view.max_scroll();
+        let desired = old_max.saturating_sub(app.scroll);
+        let delta = desired as isize - app.main_view.top as isize;
+        if delta != 0 {
+            app.main_view.scroll(&app.log, delta);
+        }
     }
-    app.log_total = total;
-    let total = total as u16;
-    let max_scroll = total.saturating_sub(log_area.height);
-    // Clamp so scrolling past the top doesn't need as many presses to come back.
-    app.scroll = app.scroll.min(max_scroll);
+    if app.log_area != log_area {
+        app.selection = None;
+    }
+    app.main_view.update(&app.log, log_area);
+    let mut log = app.log.prepare(log_area.width);
+    if !log_area.is_empty() {
+        app.log_total = log.total;
+        app.scroll = log
+            .total
+            .saturating_sub(log_area.height as usize)
+            .saturating_sub(app.main_view.top);
+        app.unseen = app.main_view.unseen;
+    }
     app.log_area = log_area;
-    let offset = max_scroll.saturating_sub(app.scroll);
+    let offset = app.main_view.top;
     let copied = if std::mem::take(&mut app.copy) {
         app.selection
-            .map(|sel| {
-                selected_text(
-                    &Paragraph::new(log.text.clone()).wrap(Wrap { trim: false }),
-                    log_area.width,
-                    sel,
-                )
-            })
+            .map(|sel| selected_text(&mut log, log_area.width, sel))
             .filter(|text| !text.is_empty())
     } else {
         None
@@ -148,7 +162,7 @@ pub fn draw(f: &mut Frame, app: &mut App, now: Instant) {
         .map(|(i, r)| {
             if i == 0 && first == 0 {
                 Line::from(vec![
-                    Span::styled(PROMPT, Style::new().fg(accent).bold()),
+                    Span::styled(prompt, Style::new().fg(accent).bold()),
                     Span::raw(r),
                 ])
             } else {
@@ -165,14 +179,16 @@ pub fn draw(f: &mut Frame, app: &mut App, now: Instant) {
         input_area,
     );
     let cursor_col = if first == 0 && cur_row == 0 {
-        cur_col + 2
+        cur_col + prompt.width()
     } else {
         cur_col
     };
-    f.set_cursor_position(Position::new(
-        input_area.x + cursor_col as u16,
-        input_area.y + 1 + (cur_row - first) as u16,
-    ));
+    if !inspecting {
+        f.set_cursor_position(Position::new(
+            input_area.x + cursor_col as u16,
+            input_area.y + 1 + (cur_row - first) as u16,
+        ));
+    }
     let status = status_line(app, status_area.width as usize);
     let used = status.width();
     f.render_widget(status, status_area);
@@ -185,25 +201,151 @@ pub fn draw(f: &mut Frame, app: &mut App, now: Instant) {
     if used + location.width() < status_area.width as usize {
         f.render_widget(location.right_aligned(), status_area);
     }
+    app.approval()
+        .filter(|_| !panel_area.is_empty())
+        .map(|a| a.presentation_id)
 }
 
-/// A subagent's live conversation, always following its end.
-fn transcript_pane(f: &mut Frame, area: Rect, log: &super::log::Log, side: bool, title: String) {
+/// Draw only the selected document; unselected retained logs are not prepared.
+fn sidebar_pane(f: &mut Frame, area: Rect, sidebar: &mut Sidebar, side: bool, now: Instant) {
+    let back = matches!(sidebar.screen, Screen::AgentOutput(_));
+    let hint = if back {
+        "Esc close · ← list"
+    } else {
+        "Esc close"
+    };
+    let label = match sidebar.screen {
+        Screen::AgentList => "Agents".into(),
+        Screen::Mcp => "MCP".into(),
+        Screen::AgentOutput(id) => sidebar
+            .get(id)
+            .map(|r| {
+                let elapsed = r
+                    .ended
+                    .unwrap_or(now)
+                    .saturating_duration_since(r.started)
+                    .as_secs();
+                let tool = r
+                    .last_tool
+                    .as_ref()
+                    .map(|t| format!(" · last tool {t}"))
+                    .unwrap_or_default();
+                let retry = if matches!(r.state, super::sidebar::State::Retrying(_)) {
+                    format!(" ({}s delay)", r.retry_delay.as_secs())
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}{retry}{} · {elapsed}s · {}{tool}",
+                    r.state.label(),
+                    if r.truncated { " (truncated)" } else { "" },
+                    r.execution.label
+                )
+            })
+            .unwrap_or_default(),
+        Screen::Closed => String::new(),
+    };
+    let title = format!(
+        " {hint} {}",
+        truncate(
+            &label,
+            (area.width as usize).saturating_sub(hint.width() + 3)
+        )
+    );
     let block = Block::default()
         .borders(if side { Borders::LEFT } else { Borders::TOP })
-        .border_style(Style::new().fg(Color::Gray))
-        .title(Span::styled(title, Style::new().fg(Color::Magenta).bold()));
+        .border_style(Style::new().fg(Color::Gray));
     let inner = block.inner(area);
-    let mut text = log.prepare(inner.width);
-    let offset = (text.total as u16).saturating_sub(inner.height);
     f.render_widget(block, area);
-    text.paint(inner, offset, f.buffer_mut());
+    // Always reserve a real heading row, including when a side border has no top edge.
+    let heading = Rect::new(inner.x, inner.y, inner.width, inner.height.min(1));
+    let content = Rect::new(
+        inner.x,
+        inner.y.saturating_add(heading.height),
+        inner.width,
+        inner.height.saturating_sub(heading.height),
+    );
+    sidebar.area = content;
+    sidebar.back = if back { heading } else { Rect::default() };
+    sidebar.hits.clear();
+    let heading_text = &title;
+    f.render_widget(
+        Line::styled(heading_text, Style::new().fg(Color::Magenta)),
+        heading,
+    );
+    match sidebar.screen {
+        Screen::AgentList => {
+            let pos = sidebar
+                .selected
+                .and_then(|id| sidebar.records.iter().position(|r| r.execution.id == id))
+                .unwrap_or(0);
+            let height = content.height as usize;
+            if pos < sidebar.list_top {
+                sidebar.list_top = pos;
+            }
+            if height > 0 && pos >= sidebar.list_top + height {
+                sidebar.list_top = pos + 1 - height;
+            }
+            if sidebar.records.is_empty() {
+                f.render_widget(
+                    Paragraph::new("No running agents. /agents list shows definitions."),
+                    content,
+                );
+            }
+            for (row, r) in sidebar
+                .records
+                .iter()
+                .skip(sidebar.list_top)
+                .take(height)
+                .enumerate()
+            {
+                let rect = Rect::new(content.x, content.y + row as u16, content.width, 1);
+                let line = Line::from(format!(
+                    "{} · {} · {}",
+                    r.execution.label,
+                    r.state.label(),
+                    r.task.replace('\n', " ")
+                ));
+                f.render_widget(
+                    if sidebar.selected == Some(r.execution.id) {
+                        line.reversed()
+                    } else {
+                        line
+                    },
+                    rect,
+                );
+                sidebar.hits.push((rect, r.execution.id));
+            }
+        }
+        Screen::AgentOutput(id) => {
+            if let Some(r) = sidebar.get_mut(id) {
+                r.viewport.update(&r.log, content);
+                r.log
+                    .prepare(content.width)
+                    .paint(content, r.viewport.top, f.buffer_mut());
+                if r.viewport.unseen > 0 && heading.width > 40 {
+                    f.render_widget(
+                        Line::styled("↓ new · End", Style::new().fg(Color::Yellow)).right_aligned(),
+                        heading,
+                    );
+                }
+            }
+        }
+        Screen::Mcp => {
+            sidebar.mcp_view.update(&sidebar.mcp, content);
+            sidebar
+                .mcp
+                .prepare(content.width)
+                .paint(content, sidebar.mcp_view.top, f.buffer_mut());
+        }
+        Screen::Closed => {}
+    }
 }
 
-fn highlight(buf: &mut Buffer, area: Rect, offset: u16, sel: Selection) {
+fn highlight(buf: &mut Buffer, area: Rect, offset: usize, sel: Selection) {
     let ((l0, c0), (l1, c1)) = sel.range();
     for row in 0..area.height {
-        let line = offset as usize + row as usize;
+        let line = offset + row as usize;
         if line < l0 || line > l1 {
             continue;
         }
@@ -218,31 +360,36 @@ fn highlight(buf: &mut Buffer, area: Rect, offset: u16, sel: Selection) {
 
 /// Renders only the selected wrapped lines off-screen and reads the cells back, so the text
 /// matches what was highlighted even where it has scrolled out of view.
-pub(super) fn selected_text(log: &Paragraph, width: u16, sel: Selection) -> String {
+pub(super) fn selected_text(log: &mut super::log::Rendered, width: u16, sel: Selection) -> String {
     let ((l0, c0), (l1, c1)) = sel.range();
-    let height = (l1 - l0 + 1).min(u16::MAX as usize) as u16;
-    let area = Rect::new(0, 0, width, height);
-    let mut buf = Buffer::empty(area);
-    log.clone().scroll((l0 as u16, 0)).render(area, &mut buf);
+    if width == 0 {
+        return String::new();
+    }
     let mut lines = Vec::new();
-    for y in 0..height {
-        let from = if y == 0 { c0 } else { 0 };
-        let to = if y == height - 1 { c1 } else { width - 1 };
-        let mut line = String::new();
-        // Cells covered by a wide char hold a placeholder space.
-        let mut hidden = 0;
-        for x in 0..width {
-            let sym = buf[(x, y)].symbol();
-            if hidden > 0 {
-                hidden -= 1;
-                continue;
+    for first in (l0..=l1).step_by(128) {
+        let height = (l1 - first + 1).min(128) as u16;
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        log.paint(area, first, &mut buf);
+        for y in 0..height {
+            let row = first + y as usize;
+            let from = if row == l0 { c0 } else { 0 };
+            let to = if row == l1 { c1 } else { width - 1 };
+            let mut line = String::new();
+            let mut hidden = 0;
+            for x in 0..width {
+                let sym = buf[(x, y)].symbol();
+                if hidden > 0 {
+                    hidden -= 1;
+                    continue;
+                }
+                hidden = buf[(x, y)].cell_width().saturating_sub(1) as usize;
+                if (from..=to).contains(&x) {
+                    line.push_str(sym);
+                }
             }
-            hidden = sym.width().saturating_sub(1);
-            if (from..=to).contains(&x) {
-                line.push_str(sym);
-            }
+            lines.push(line.trim_end().to_string());
         }
-        lines.push(line.trim_end().to_string());
     }
     lines.join("\n")
 }
@@ -262,7 +409,11 @@ fn panel_lines(
         let last = lines.len().saturating_sub(1);
         return (lines, last);
     }
-    let items = app.completions();
+    let items = if app.sidebar.is_open() && !app.sidebar.command_entry {
+        Vec::new()
+    } else {
+        app.completions()
+    };
     if !items.is_empty() {
         let selected = app.completion.min(items.len() - 1);
         let name_width = items.iter().map(|c| c.label.len()).max().unwrap_or(0) + 1;
@@ -370,12 +521,15 @@ fn approval_lines(a: &Approval, width: usize, cap: usize, accent: Color) -> Vec<
     let mut options = Vec::new();
     for (i, label) in APPROVAL_OPTIONS.iter().enumerate() {
         let text = format!(" {label} ");
-        options.push(if i == a.choice {
+        options.push(if Some(i) == a.choice {
             Span::styled(text, Style::new().fg(accent).bold().reversed())
         } else {
             Span::raw(text)
         });
         options.push(Span::raw(" "));
+    }
+    if a.choice.is_none() {
+        options.push(Span::raw("←/→/Tab choose, Enter confirm"));
     }
     lines.push(Line::from(options));
     lines

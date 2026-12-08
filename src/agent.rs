@@ -21,7 +21,64 @@ use crate::metrics;
 use crate::subagents::{self, Subagent, Subagents};
 use crate::tools::{self, SKILL_TOOL, ToolRegistry};
 
+/// Ephemeral identity; labels may recur within the same session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExecutionId {
+    pub generation: u64,
+    pub number: usize,
+}
+
+#[derive(Clone, Default)]
+pub struct ExecutionScope {
+    pub generation: u64,
+    counter: Arc<AtomicUsize>,
+}
+
+impl ExecutionScope {
+    pub fn allocate(&self, label: String, background: bool) -> Execution {
+        Execution {
+            id: ExecutionId {
+                generation: self.generation,
+                number: self.counter.fetch_add(1, Ordering::Relaxed),
+            },
+            label,
+            background,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Execution {
+    pub id: ExecutionId,
+    pub label: String,
+    pub background: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalOutcome {
+    Completed,
+    Failed,
+    Interrupted,
+}
+
 pub enum AgentEvent {
+    ChildStarted {
+        execution: Execution,
+        task: String,
+    },
+    ChildEvent {
+        id: ExecutionId,
+        event: Box<AgentEvent>,
+    },
+    ChildFinished {
+        id: ExecutionId,
+        outcome: TerminalOutcome,
+        truncated: bool,
+        explanation: Option<String>,
+    },
+    RetryFinished {
+        sequence: usize,
+    },
     TextDelta(String),
     Thinking,
     /// `agent` is the label of the subagent making the call, `None` for the main agent.
@@ -71,17 +128,9 @@ pub enum AgentEvent {
         agent: Option<String>,
         reply: oneshot::Sender<Answer>,
     },
-    /// A subagent began `task`; its text follows as `SubagentText`, for the TUI's live view.
-    SubagentStarted {
-        agent: String,
-        task: String,
-    },
-    SubagentText {
-        agent: String,
-        text: String,
-    },
     /// A failed request is sent again after `delay`; shown while it waits, not logged.
     Retrying {
+        sequence: usize,
         reason: String,
         delay: std::time::Duration,
     },
@@ -96,6 +145,7 @@ pub enum Answer {
 }
 
 pub struct Run {
+    pub executions: ExecutionScope,
     pub provider: Arc<dyn LlmProvider>,
     pub model: ModelConfig,
     pub access: Access,
@@ -116,12 +166,11 @@ pub struct Run {
 
 pub enum BackgroundEvent {
     /// Sent before any of its events; labels are unique per session.
-    Started {
-        label: String,
-    },
+    Started { execution: Execution },
     /// Tool starts, approvals and metrics of a running subagent, tagged with its label.
     Event(AgentEvent),
     Finished {
+        id: ExecutionId,
         label: String,
         report: String,
     },
@@ -131,8 +180,14 @@ pub enum BackgroundEvent {
 /// bypass the `run_id` check, and report to the TUI when done.
 pub struct Background {
     tx: UnboundedSender<BackgroundEvent>,
-    tasks: Mutex<Vec<AbortHandle>>,
+    tasks: Mutex<BackgroundTasks>,
     started: AtomicUsize,
+}
+
+#[derive(Default)]
+struct BackgroundTasks {
+    generation: u64,
+    handles: Vec<AbortHandle>,
 }
 
 impl Background {
@@ -146,46 +201,138 @@ impl Background {
 
     /// Stops all of them, for `/clear` and `/resume`: their reports belong to another history.
     pub fn cancel(&self) {
-        for t in self
-            .tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
-        {
-            t.abort();
+        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        tasks.generation += 1;
+        for task in tasks.handles.drain(..) {
+            task.abort();
         }
     }
 
     /// `prefix` goes before the report, as it does before a foreground one.
-    fn spawn(&self, mut sub: Run, def: &Subagent, prefix: String) -> String {
+    fn spawn(&self, mut sub: Run, def: &Subagent, prefix: String) -> anyhow::Result<String> {
+        // Serialize registration with reset: an aborted old parent cannot register a late
+        // background child after the departing session's cancellation pass.
+        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        if sub.executions.generation != tasks.generation {
+            bail!("the execution's session has ended");
+        }
         let n = self.started.fetch_add(1, Ordering::Relaxed) + 1;
         let label = format!("{}#bg{n}", def.name);
+        let execution = sub.executions.allocate(label.clone(), true);
+        let id = execution.id;
         let _ = self.tx.send(BackgroundEvent::Started {
-            label: label.clone(),
+            execution: execution.clone(),
         });
         let tx = self.tx.clone();
         let sink: Sink = Arc::new(move |ev| {
             let _ = tx.send(BackgroundEvent::Event(ev));
         });
-        let sink = sub_sink(&sink, def, label.clone(), task(&sub));
+        let sink = sub_sink(&sink, def, execution, task(&sub));
         let tx = self.tx.clone();
         let task_label = label.clone();
         let task = tokio::spawn(async move {
-            let report = match drive(&mut sub, &sink).await {
+            let result = drive(&mut sub, &sink).await;
+            emit_terminal(&tx_sink(&tx), id, &result);
+            let report = match result {
                 Ok(o) if o.text.trim().is_empty() => "It ended without a report.".into(),
                 Ok(o) if o.truncated => format!("{prefix}{}\n[cut off at max_tokens]", o.text),
                 Ok(o) => prefix + &o.text,
                 Err(e) => format!("It failed: {e:#}"),
             };
             let _ = tx.send(BackgroundEvent::Finished {
+                id,
                 label: task_label,
                 report,
             });
         });
-        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        tasks.retain(|t| !t.is_finished());
-        tasks.push(task.abort_handle());
-        label
+        tasks.handles.retain(|t| !t.is_finished());
+        tasks.handles.push(task.abort_handle());
+        Ok(label)
+    }
+}
+
+fn tx_sink(tx: &UnboundedSender<BackgroundEvent>) -> Sink {
+    let tx = tx.clone();
+    Arc::new(move |event| {
+        let _ = tx.send(BackgroundEvent::Event(event));
+    })
+}
+
+fn emit_terminal(sink: &Sink, id: ExecutionId, result: &anyhow::Result<Outcome>) {
+    let (outcome, truncated, explanation) = match result {
+        Ok(o) if !o.text.trim().is_empty() => (
+            TerminalOutcome::Completed,
+            o.truncated,
+            o.truncated.then(|| "cut off at max_tokens".into()),
+        ),
+        Ok(o) => (
+            TerminalOutcome::Failed,
+            o.truncated,
+            Some(
+                if o.truncated {
+                    "the subagent's response was cut off at max_tokens"
+                } else {
+                    "the subagent ended without a report"
+                }
+                .into(),
+            ),
+        ),
+        Err(e) => (TerminalOutcome::Failed, false, Some(format!("{e:#}"))),
+    };
+    sink(AgentEvent::ChildFinished {
+        id,
+        outcome,
+        truncated,
+        explanation,
+    });
+}
+
+/// The provider owns backoff; this deadline only describes the visible waiting interval.
+#[derive(Default)]
+struct RetryTimer {
+    pending: Option<(usize, tokio::time::Instant)>,
+}
+
+impl RetryTimer {
+    async fn next(
+        &mut self,
+        stream: &mut futures::stream::BoxStream<'static, anyhow::Result<LlmEvent>>,
+        sequence: &mut usize,
+        sink: &Sink,
+    ) -> Option<anyhow::Result<LlmEvent>> {
+        loop {
+            let deadline = self.pending.map(|(_, at)| at);
+            let item = tokio::select! {
+                biased;
+                item = stream.next() => item,
+                _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await; } else { std::future::pending::<()>().await; } } => {
+                    self.expire(sink);
+                    continue;
+                }
+            };
+            match &item {
+                Some(Ok(LlmEvent::Retry { delay, .. })) => {
+                    *sequence += 1;
+                    self.pending = Some((*sequence, tokio::time::Instant::now() + *delay));
+                }
+                None | Some(Err(_) | Ok(LlmEvent::Done { .. })) => self.pending = None,
+                _ => {}
+            }
+            // Expire only after the caller has emitted Retry's start, on the next receive.
+            if !matches!(item, Some(Ok(LlmEvent::Retry { .. }))) {
+                self.expire(sink);
+            }
+            return item;
+        }
+    }
+    fn expire(&mut self, sink: &Sink) {
+        if self
+            .pending
+            .is_some_and(|(_, at)| at <= tokio::time::Instant::now())
+        {
+            let (sequence, _) = self.pending.take().unwrap();
+            sink(AgentEvent::RetryFinished { sequence });
+        }
     }
 }
 
@@ -250,6 +397,7 @@ pub async fn run(mut r: Run, tx: UnboundedSender<(u64, AgentEvent)>, run_id: u64
 
 /// Requests and runs tool calls until the model answers without any.
 async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
+    let mut retry_sequence = 0;
     let mut context_window = match r.model.context_window {
         Some(c) => Some(c),
         None => r.provider.context_window().await,
@@ -394,7 +542,8 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
         let mut done = false;
         // Server tokens of this request and response, if reported.
         let mut used = None;
-        while let Some(ev) = stream.next().await {
+        let mut retry = RetryTimer::default();
+        while let Some(ev) = retry.next(&mut stream, &mut retry_sequence, sink).await {
             if stats.first_token_ms.is_none()
                 && matches!(ev, Ok(LlmEvent::TextDelta(_) | LlmEvent::ReasoningDelta(_)))
             {
@@ -438,7 +587,11 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
                     text.clear();
                     reasoning.clear();
                     stats.first_token_ms = None;
-                    sink(AgentEvent::Retrying { reason, delay });
+                    sink(AgentEvent::Retrying {
+                        sequence: retry_sequence,
+                        reason,
+                        delay,
+                    });
                 }
                 Err(e) => {
                     if let Some(o) = e.downcast_ref::<ContextOverflow>()
@@ -886,6 +1039,7 @@ fn delegate<'a>(
             Access::Full
         };
         let mut sub = Run {
+            executions: r.executions.clone(),
             provider,
             model,
             access,
@@ -911,15 +1065,19 @@ fn delegate<'a>(
                 .as_ref()
                 .filter(|_| r.agents.parallel)
                 .ok_or_else(|| anyhow!("background agents are unavailable"))?;
-            let label = bg.spawn(sub, def, prefix);
+            let label = bg.spawn(sub, def, prefix)?;
             return Ok(format!(
                 "Started in the background as `{label}`. Its report arrives as a new message when \
                  it finishes: do not wait or poll for it, continue with other work or end your turn."
             ));
         }
         let label = format!("{}{}", def.name, suffix.unwrap_or_default());
-        let sub_sink = sub_sink(sink, def, label, task(&sub));
-        let out = drive(&mut sub, &sub_sink).await?;
+        let execution = r.executions.allocate(label, false);
+        let id = execution.id;
+        let sub_sink = sub_sink(sink, def, execution, task(&sub));
+        let result = drive(&mut sub, &sub_sink).await;
+        emit_terminal(sink, id, &result);
+        let out = result?;
         if out.text.trim().is_empty() {
             bail!(if out.truncated {
                 "the subagent's response was cut off at max_tokens"
@@ -944,18 +1102,20 @@ fn task(sub: &Run) -> String {
 
 /// Passes on what the TUI shows of a subagent's work, tagged with `label`. Its history and
 /// context usage stay with it: only the final response reaches the caller.
-fn sub_sink(parent: &Sink, def: &Subagent, label: String, task: String) -> Sink {
-    let parent = Arc::clone(parent);
-    parent(AgentEvent::SubagentStarted {
-        agent: label.clone(),
-        task,
+fn sub_sink(parent: &Sink, def: &Subagent, execution: Execution, task: String) -> Sink {
+    let label = execution.label.clone();
+    let id = execution.id;
+    parent(AgentEvent::ChildStarted { execution, task });
+    let outer = Arc::clone(parent);
+    let parent: Sink = Arc::new(move |event| {
+        outer(AgentEvent::ChildEvent {
+            id,
+            event: Box::new(event),
+        })
     });
     let model = def.target.as_ref().map(|t| t.label.clone());
     Arc::new(move |ev| match ev {
-        AgentEvent::TextDelta(text) => parent(AgentEvent::SubagentText {
-            agent: label.clone(),
-            text,
-        }),
+        AgentEvent::TextDelta(text) => parent(AgentEvent::TextDelta(text)),
         AgentEvent::ToolStart {
             name, arguments, ..
         } => parent(AgentEvent::ToolStart {
@@ -1004,10 +1164,16 @@ fn sub_sink(parent: &Sink, def: &Subagent, label: String, task: String) -> Sink 
             "event": "reasoning_pruned", "estimated_tokens": estimated_tokens,
             "agent": label, "model": model
         }))),
-        AgentEvent::Retrying { reason, delay } => parent(AgentEvent::Retrying {
+        AgentEvent::Retrying {
+            sequence,
+            reason,
+            delay,
+        } => parent(AgentEvent::Retrying {
+            sequence,
             reason: format!("{label}: {reason}"),
             delay,
         }),
+        AgentEvent::RetryFinished { sequence } => parent(AgentEvent::RetryFinished { sequence }),
         _ => {}
     })
 }
@@ -1060,6 +1226,7 @@ async fn summarize_history(
     window: Option<u32>,
     sink: &Sink,
 ) -> anyhow::Result<String> {
+    let mut retry_sequence = 0;
     let mut window = window;
     let mut window_origin = window_source(r, window).to_string();
     let transcript = serde_json::to_string(&r.history)?;
@@ -1127,7 +1294,8 @@ async fn summarize_history(
         let mut failure = None;
         let mut overflow = false;
         let mut done = false;
-        while let Some(ev) = stream.next().await {
+        let mut retry = RetryTimer::default();
+        while let Some(ev) = retry.next(&mut stream, &mut retry_sequence, sink).await {
             if stats.first_token_ms.is_none()
                 && matches!(ev, Ok(LlmEvent::TextDelta(_) | LlmEvent::ReasoningDelta(_)))
             {
@@ -1157,7 +1325,11 @@ async fn summarize_history(
                 Ok(LlmEvent::Retry { reason, delay }) => {
                     next.clear();
                     stats.first_token_ms = None;
-                    sink(AgentEvent::Retrying { reason, delay });
+                    sink(AgentEvent::Retrying {
+                        sequence: retry_sequence,
+                        reason,
+                        delay,
+                    });
                 }
                 Err(e) => {
                     overflow = e.is::<ContextOverflow>();
@@ -1597,6 +1769,7 @@ mod tests {
 
     fn test_run(provider: Arc<RecordingProvider>, window: u32) -> Run {
         Run {
+            executions: ExecutionScope::default(),
             provider,
             model: serde_json::from_value(
                 serde_json::json!({ "id": "test", "context_window": window, "max_tokens": 256 }),
@@ -2000,6 +2173,7 @@ mod tests {
 
         let provider = Arc::new(Provider::default());
         let mut run = Run {
+            executions: ExecutionScope::default(),
             provider: provider.clone(),
             model: serde_json::from_value(serde_json::json!({
                 "id": "test", "context_window": 128_000
@@ -2295,5 +2469,378 @@ mod tests {
                 assert_eq!(format!("{prefix}{remaining}"), original);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod execution_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn done(truncated: bool) -> LlmEvent {
+        LlmEvent::Done {
+            tool_calls: Vec::new(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+            truncated,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_replacement_zero_delay_and_ready_text_cannot_starve_expiry() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let saved = seen.clone();
+        let sink: Sink = Arc::new(move |ev| {
+            if let AgentEvent::RetryFinished { sequence } = ev {
+                saved.lock().unwrap().push(sequence);
+            }
+        });
+        let mut retry = RetryTimer {
+            pending: Some((1, tokio::time::Instant::now())),
+        };
+        let mut seq = 1;
+        let mut stream = futures::stream::iter([
+            Ok(LlmEvent::Retry {
+                reason: "replace".into(),
+                delay: Duration::from_secs(5),
+            }),
+            Ok(LlmEvent::TextDelta("during delay".into())),
+            Ok(LlmEvent::Retry {
+                reason: "zero".into(),
+                delay: Duration::ZERO,
+            }),
+            Ok(LlmEvent::TextDelta("ready".into())),
+            Ok(LlmEvent::TextDelta("also ready".into())),
+        ])
+        .boxed();
+        retry
+            .next(&mut stream, &mut seq, &sink)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seq, 2);
+        assert!(seen.lock().unwrap().is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            retry
+                .next(&mut stream, &mut seq, &sink)
+                .await
+                .unwrap()
+                .unwrap(),
+            LlmEvent::TextDelta(_)
+        ));
+        assert!(seen.lock().unwrap().is_empty());
+        retry
+            .next(&mut stream, &mut seq, &sink)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seq, 3);
+        assert!(seen.lock().unwrap().is_empty());
+        retry
+            .next(&mut stream, &mut seq, &sink)
+            .await
+            .unwrap()
+            .unwrap();
+        retry
+            .next(&mut stream, &mut seq, &sink)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_error_and_abortion_cancel_retry_presentation() {
+        for item in [Ok(done(false)), Err(anyhow!("stream failed"))] {
+            let sink: Sink = Arc::new(|_| panic!("terminal must win"));
+            let mut retry = RetryTimer {
+                pending: Some((1, tokio::time::Instant::now())),
+            };
+            let mut stream = futures::stream::iter([item]).boxed();
+            retry.next(&mut stream, &mut 1, &sink).await;
+            assert!(retry.pending.is_none());
+        }
+        let sink: Sink = Arc::new(|_| panic!("aborted timer fired"));
+        let task = tokio::spawn(async move {
+            let mut retry = RetryTimer {
+                pending: Some((1, tokio::time::Instant::now() + Duration::from_secs(5))),
+            };
+            let mut stream = futures::stream::pending().boxed();
+            retry.next(&mut stream, &mut 1, &sink).await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::advance(Duration::from_secs(10)).await;
+    }
+
+    struct Scripted {
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl LlmProvider for Scripted {
+        fn stream(
+            &self,
+            req: ChatRequest,
+        ) -> futures::stream::BoxStream<'static, anyhow::Result<LlmEvent>> {
+            let task = req
+                .messages
+                .iter()
+                .find_map(|m| {
+                    if let Message::User(t) = m {
+                        Some(t.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            let release = self.release.clone();
+            futures::stream::once(async move {
+                if task == "slow" {
+                    release.notified().await;
+                }
+                if task == "error" {
+                    Err(anyhow!("scripted failure"))
+                } else {
+                    Ok(LlmEvent::TextDelta(if task == "empty" {
+                        String::new()
+                    } else {
+                        task.clone()
+                    }))
+                }
+            })
+            .chain(futures::stream::iter([Ok(done(
+                req.messages
+                    .iter()
+                    .any(|m| matches!(m, Message::User(t) if t == "truncated")),
+            ))]))
+            .boxed()
+        }
+    }
+
+    fn scripted_run(release: Arc<tokio::sync::Notify>) -> Run {
+        let mut agents = Subagents::default();
+        agents.parallel = true;
+        agents.list.push(Arc::new(Subagent {
+            name: "worker".into(),
+            description: "test".into(),
+            prompt: "report".into(),
+            tools: None,
+            model: None,
+            target: None,
+            think: None,
+            extra: None,
+            path: std::path::PathBuf::new(),
+        }));
+        Run {
+            executions: ExecutionScope::default(),
+            provider: Arc::new(Scripted { release }),
+            model: serde_json::from_value(
+                serde_json::json!({"id":"test", "context_window":128000}),
+            )
+            .unwrap(),
+            access: Access::Full,
+            history: vec![Message::User("parent".into())],
+            token_scale: 1.0,
+            tools: Arc::new(ToolRegistry::new(
+                std::env::temp_dir(),
+                Arc::new(crate::skills::Skills::default()),
+            )),
+            instructions: None,
+            skills: None,
+            repo_map: None,
+            extra: None,
+            agents: Arc::new(agents),
+            sub: None,
+            background: None,
+        }
+    }
+    fn invocation(task: &str) -> ToolCall {
+        ToolCall {
+            id: task.into(),
+            name: subagents::TOOL.into(),
+            arguments: serde_json::json!({"agent":"worker", "task":task}).to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_children_finish_individually_before_parent_results_and_repeated_labels_differ()
+     {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let r = scripted_run(release.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(move |ev| {
+            tx.send(ev).unwrap();
+        });
+        let task = tokio::spawn(async move {
+            let calls = [invocation("fast"), invocation("slow")];
+            let (results, _) = run_calls(&r, &calls, 10000, &sink).await;
+            assert_eq!(results.len(), 2);
+            delegate(&r, &invocation("repeat"), None, &sink)
+                .await
+                .unwrap();
+            delegate(&r, &invocation("repeat"), None, &sink)
+                .await
+                .unwrap();
+        });
+        let mut starts = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                AgentEvent::ChildStarted { execution, .. } => starts.push(execution),
+                AgentEvent::ChildFinished { id, outcome, .. } => {
+                    assert_eq!(id, starts[0].id);
+                    assert_eq!(outcome, TerminalOutcome::Completed);
+                    break;
+                }
+                AgentEvent::ToolResult { agent: None, .. } => {
+                    panic!("parent result before slow child released")
+                }
+                _ => {}
+            }
+        }
+        assert!(!task.is_finished());
+        release.notify_one();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::ChildStarted { execution, .. } = ev {
+                starts.push(execution);
+            }
+        }
+        task.await.unwrap();
+        assert_eq!(starts.len(), 4);
+        assert_eq!(starts[2].label, starts[3].label);
+        assert_ne!(starts[2].id, starts[3].id);
+    }
+
+    #[tokio::test]
+    async fn terminal_outcomes_distinguish_error_empty_truncated_and_background_report_order() {
+        let mut r = scripted_run(Arc::new(tokio::sync::Notify::new()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(move |ev| {
+            tx.send(ev).unwrap();
+        });
+        for task in ["error", "empty", "truncated"] {
+            let _ = delegate(&r, &invocation(task), None, &sink).await;
+        }
+        let mut terminals = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::ChildFinished {
+                outcome,
+                truncated,
+                explanation,
+                ..
+            } = event
+            {
+                terminals.push((outcome, truncated, explanation));
+            }
+        }
+        assert_eq!(terminals.len(), 3);
+        assert_eq!(terminals[0].0, TerminalOutcome::Failed);
+        assert_eq!(terminals[1].0, TerminalOutcome::Failed);
+        assert!(
+            terminals[1]
+                .2
+                .as_deref()
+                .unwrap()
+                .contains("without a report")
+        );
+        assert_eq!(terminals[2].0, TerminalOutcome::Completed);
+        assert!(terminals[2].1);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        r.background = Some(Arc::new(Background::new(tx)));
+        let mut call = invocation("background");
+        call.arguments =
+            serde_json::json!({"agent":"worker", "task":"background", "background":true})
+                .to_string();
+        delegate(&r, &call, None, &sink).await.unwrap();
+        let mut terminal = None;
+        loop {
+            match rx.recv().await.unwrap() {
+                BackgroundEvent::Event(AgentEvent::ChildFinished { id, .. }) => terminal = Some(id),
+                BackgroundEvent::Finished { id, report, .. } => {
+                    assert_eq!(terminal, Some(id));
+                    assert!(report.contains("background"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    #[tokio::test]
+    async fn reset_rejects_late_background_registration_from_old_parent_scope() {
+        let mut r = scripted_run(Arc::new(tokio::sync::Notify::new()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let bg = Arc::new(Background::new(tx));
+        r.background = Some(bg.clone());
+        let sink: Sink = Arc::new(|_| {});
+        let call = ToolCall {
+            id: "late".into(),
+            name: subagents::TOOL.into(),
+            arguments: serde_json::json!({"agent":"worker", "task":"report", "background":true})
+                .to_string(),
+        };
+        bg.cancel();
+        assert!(delegate(&r, &call, None, &sink).await.is_err());
+        assert!(rx.try_recv().is_err());
+        r.executions.generation += 1;
+        delegate(&r, &call, None, &sink).await.unwrap();
+        loop {
+            if let BackgroundEvent::Finished { id, .. } = rx.recv().await.unwrap() {
+                assert_eq!(id.generation, 1);
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn identity_is_shared_but_generation_is_captured() {
+        let scope = ExecutionScope::default();
+        let mut next = scope.clone();
+        next.generation += 1;
+        let a = scope.allocate("worker".into(), false);
+        let b = scope.allocate("worker".into(), false);
+        let c = next.allocate("worker".into(), true);
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.id.generation, 0);
+        assert_eq!(c.id.generation, 1);
+        assert!(c.id.number > b.id.number);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn presentation_deadline_expires_without_provider_output() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let sink: Sink = Arc::new(move |ev| {
+            if let AgentEvent::RetryFinished { sequence } = ev {
+                seen.lock().unwrap().push(sequence);
+            }
+        });
+        let mut timer = RetryTimer {
+            pending: Some((7, tokio::time::Instant::now() + Duration::from_secs(2))),
+        };
+        let mut stream = futures::stream::pending().boxed();
+        let mut sequence = 7;
+        let receive = timer.next(&mut stream, &mut sequence, &sink);
+        tokio::pin!(receive);
+        tokio::select! {
+            _ = &mut receive => panic!("provider is held open"),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+        }
+        assert_eq!(*events.lock().unwrap(), vec![7]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_terminal_cancels_expired_deadline() {
+        let sink: Sink = Arc::new(|_| panic!("cancelled deadline emitted"));
+        let mut timer = RetryTimer {
+            pending: Some((1, tokio::time::Instant::now())),
+        };
+        let mut stream = futures::stream::empty().boxed();
+        assert!(timer.next(&mut stream, &mut 1, &sink).await.is_none());
+        assert!(timer.pending.is_none());
     }
 }
