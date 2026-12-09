@@ -244,8 +244,7 @@ fn think_preset(name: &str) -> Result<IndexMap<String, Value>, String> {
                     }
                 });
                 if enabled {
-                    patch["reasoning_effort"] =
-                        json!(if level == "xhigh" { "xhigh" } else { "medium" });
+                    patch["reasoning_effort"] = json!(level);
                     let budget = match level {
                         "low" => Some(512),
                         "medium" => Some(1024),
@@ -626,7 +625,7 @@ mod tests {
             json!({
                 "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
                 "presence_penalty": 0.0, "repeat_penalty": 1.0,
-                "reasoning_effort": "medium",
+                "reasoning_effort": "low",
                 "chat_template_kwargs": { "enable_thinking": true, "preserve_thinking": true },
                 "thinking_budget_tokens": 512,
                 "reasoning_budget_message": "Conclude your reasoning and provide the answer or tool call."
@@ -634,6 +633,9 @@ mod tests {
         );
         assert_eq!(think.levels["medium"]["thinking_budget_tokens"], 1024);
         assert_eq!(think.levels["high"]["thinking_budget_tokens"], 2048);
+        for level in ["low", "medium", "high", "xhigh"] {
+            assert_eq!(think.levels[level]["reasoning_effort"], level);
+        }
         let xhigh = &think.levels["xhigh"];
         assert_eq!(xhigh["reasoning_effort"], "xhigh");
         assert_eq!(xhigh["chat_template_kwargs"]["enable_thinking"], true);
