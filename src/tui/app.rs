@@ -175,6 +175,19 @@ fn is_command(skill: &Skill) -> bool {
     skill.user_invocable && !commands::is_builtin(&skill.name)
 }
 
+impl App {
+    /// Whether slash input is a built-in command or an invocable skill.
+    /// Anything else (e.g. a path like `/home/…`) is regular user input.
+    fn is_known_command(&self, cmd: &Command) -> bool {
+        match cmd {
+            Command::Other { name, .. } => {
+                self.skills.get(name).is_some_and(is_command)
+            }
+            _ => true,
+        }
+    }
+}
+
 fn default_think(model: &ModelConfig) -> Option<String> {
     model.think.as_ref().and_then(|t| t.default.clone())
 }
@@ -265,6 +278,9 @@ pub struct Approval {
 
 const NO_PROVIDERS: &str = "no providers configured: add one to ~/.config/xarness/config.json \
      or ./.xarness/config.json, then restart";
+const NO_MODEL_SELECTED: &str = "no model selected: choose one with /model";
+const MODELS_NOT_LOADED: &str = "no models loaded: providers are configured but none returned a \
+     model list; check that the servers are reachable or add `models` to the config, then restart";
 
 pub struct App {
     executions: agent::ExecutionScope,
@@ -377,12 +393,22 @@ impl App {
         map_tx: UnboundedSender<Option<repomap::RepoMap>>,
         resume: bool,
     ) -> anyhow::Result<Self> {
-        let active = config
-            .default_model()?
-            .map(|(name, model)| Active::new(&config, name, model));
-        let log = match active {
-            Some(_) => Vec::new(),
-            None => vec![Entry::Info(NO_PROVIDERS.into())],
+        let (active, log) = match config.default_model() {
+            Ok(Some((name, model))) => (Some(Active::new(&config, name, model)), Vec::new()),
+            Ok(None) => (
+                None,
+                vec![Entry::Info(Self::empty_models_notice(&config).into())],
+            ),
+            // Start anyway: the user can pick a model with /model.
+            Err(e) => {
+                let spec = config.default.as_deref().unwrap_or("<invalid>");
+                (
+                    None,
+                    vec![Entry::Error(format!(
+                        "default model `{spec}` is unavailable: {e}; choose one with /model"
+                    ))],
+                )
+            }
         };
         let instructions = std::fs::read_to_string(tools.root().join("AGENTS.md"))
             .ok()
@@ -1118,6 +1144,26 @@ impl App {
             .map_or(self.input.len(), |(i, _)| i)
     }
 
+    /// Notice for a config with an empty model list: no providers at all, or configured
+    /// providers whose servers did not report models.
+    fn empty_models_notice(config: &Config) -> &str {
+        if config.providers.is_empty() {
+            NO_PROVIDERS
+        } else {
+            MODELS_NOT_LOADED
+        }
+    }
+
+    /// Notice for an action that needs a model: no models at all (see `empty_models_notice`),
+    /// or models exist but none is selected (e.g. the configured `default` is not available).
+    fn missing_model_notice(&self) -> &str {
+        if self.config.providers.values().any(|p| !p.models.is_empty()) {
+            NO_MODEL_SELECTED
+        } else {
+            Self::empty_models_notice(&self.config)
+        }
+    }
+
     fn submit(&mut self) {
         let text = std::mem::take(&mut self.input).trim().to_string();
         self.cursor = 0;
@@ -1131,11 +1177,16 @@ impl App {
         self.scroll = 0;
         if text.starts_with('/') {
             self.sidebar.command_entry = false;
-            self.command(commands::parse(&self.expand_pastes(&text)));
-            return;
+            let cmd = commands::parse(&self.expand_pastes(&text));
+            if self.is_known_command(&cmd) {
+                self.command(cmd);
+                return;
+            }
+            // Unrecognized slash input (e.g. a path like `/home/…`): treat as a regular message.
         }
         if self.active.is_none() {
-            self.log.push(Entry::Error(NO_PROVIDERS.into()));
+            self.log
+                .push(Entry::Error(self.missing_model_notice().into()));
             self.input = text;
             self.cursor = self.input.chars().count();
             return;
@@ -1421,7 +1472,8 @@ impl App {
     fn start_compact(&mut self, focus: Option<String>, automatic: bool) {
         self.session_request += 1;
         let Some(run) = self.new_run() else {
-            self.log.push(Entry::Error(NO_PROVIDERS.into()));
+            self.log
+                .push(Entry::Error(self.missing_model_notice().into()));
             return;
         };
         self.record_diagnostic(
@@ -1573,21 +1625,24 @@ impl App {
     fn command(&mut self, cmd: Command) {
         match cmd {
             Command::Model(None) => {
-                let Some(active) = &self.active else {
-                    self.log.push(Entry::Info(NO_PROVIDERS.into()));
-                    return;
-                };
-                let current = format!("{}/{}", active.provider_name, active.model.id);
+                let current = self
+                    .active
+                    .as_ref()
+                    .map(|a| format!("{}/{}", a.provider_name, a.model.id));
                 let list = self
                     .config
                     .all_models()
                     .map(|m| {
-                        let mark = if m == current { "*" } else { " " };
+                        let mark = if Some(m.clone()) == current { "*" } else { " " };
                         format!("{mark} {m}")
                     })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.log.push(Entry::Info(list));
+                    .collect::<Vec<_>>();
+                if list.is_empty() {
+                    self.log
+                        .push(Entry::Info(Self::empty_models_notice(&self.config).into()));
+                } else {
+                    self.log.push(Entry::Info(list.join("\n")));
+                }
             }
             Command::Model(Some(spec)) => match self.config.resolve_model(&spec) {
                 Ok((provider, model)) => {
@@ -1989,7 +2044,8 @@ impl App {
 
     fn invoke_skill(&mut self, skill: &Skill, arg: Option<String>) {
         if self.active.is_none() {
-            self.log.push(Entry::Error(NO_PROVIDERS.into()));
+            self.log
+                .push(Entry::Error(self.missing_model_notice().into()));
             return;
         }
         if self.is_running() {
@@ -2008,7 +2064,11 @@ impl App {
         let mut text = format!("[skill `{}` invoked by the user]\n\n{body}", skill.name);
         let mut shown = format!("/{}", skill.name);
         if let Some(a) = arg {
-            text.push_str(&format!("\n\nArguments: {a}"));
+            // Resolve @path mentions in the arguments like `send` does for messages.
+            text.push_str(&format!(
+                "\n\nArguments: {}",
+                super::paths::resolve_mentions(&a, self.tools.root())
+            ));
             shown.push_str(&format!(" {a}"));
         }
         self.access = if skill.read_only {
@@ -3190,6 +3250,148 @@ mod path_tests {
         app.refresh_paths();
         app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.input, "/quit ");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_default_starts_with_a_prompt_to_pick_a_model() {
+        let root = std::env::temp_dir().join(format!("xarness-bad-default-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let skills = Arc::new(Skills::default());
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (bg, _) = tokio::sync::mpsc::unbounded_channel();
+        let (map, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            serde_json::from_value(serde_json::json!({
+                "default": "test/missing",
+                "providers": { "test": {
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "models": [{ "id": "present" }]
+                } }
+            }))
+            .unwrap(),
+            ToolRegistry::new(root.clone(), skills.clone()),
+            skills,
+            tx,
+            bg,
+            map,
+            false,
+        )
+        .unwrap();
+        assert!(app.active.is_none());
+        let last = app.log.last();
+        assert!(
+            matches!(last, Some(Entry::Error(msg)) if msg.contains("test/missing") && msg.contains("/model")),
+            "startup log must name the bad default and point to /model, got an error entry: {:?}",
+            last.is_some_and(|e| matches!(e, Entry::Error(_)))
+        );
+        // Submitting a message asks for a model instead of repeating the providers hint.
+        app.input = "hello".into();
+        app.cursor = 5;
+        app.submit();
+        let last = app.log.last();
+        assert!(
+            matches!(last, Some(Entry::Error(msg)) if msg.contains("no model selected")),
+            "submit without a model must ask to pick one, got an entry: {}",
+            last.is_some()
+        );
+        // /model lists what is available without an active model.
+        app.command(Command::Model(None));
+        let last = app.log.last();
+        assert!(
+            matches!(last, Some(Entry::Info(msg)) if msg.contains("test/present")),
+            "/model must list available models"
+        );
+        // The selection then works as usual.
+        app.command(Command::Model(Some("test/present".into())));
+        assert!(app.active.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_provider_without_models_reports_a_failed_load() {
+        let root = std::env::temp_dir().join(format!("xarness-no-models-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let skills = Arc::new(Skills::default());
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (bg, _) = tokio::sync::mpsc::unbounded_channel();
+        let (map, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            serde_json::from_value(serde_json::json!({
+                "providers": { "local": { "base_url": "http://127.0.0.1:1/v1" } }
+            }))
+            .unwrap(),
+            ToolRegistry::new(root.clone(), skills.clone()),
+            skills,
+            tx,
+            bg,
+            map,
+            false,
+        )
+        .unwrap();
+        assert!(app.active.is_none());
+        let last = app.log.last();
+        assert!(
+            matches!(last, Some(Entry::Info(msg)) if msg.contains("no models loaded")),
+            "startup must report the failed model load, not missing providers: {:?}",
+            last.is_some()
+        );
+        // Same for sending without a model.
+        app.input = "hello".into();
+        app.cursor = 5;
+        app.submit();
+        let last = app.log.last();
+        assert!(
+            matches!(last, Some(Entry::Error(msg)) if msg.contains("no models loaded")),
+            "submit without a model must report the failed load, got an error entry: {}",
+            last.is_some()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_think_is_selectable_for_server_fetched_models() {
+        let root =
+            std::env::temp_dir().join(format!("xarness-think-fetched-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let skills = Arc::new(Skills::default());
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (bg, _) = tokio::sync::mpsc::unbounded_channel();
+        let (map, _) = tokio::sync::mpsc::unbounded_channel();
+        // The provider state as fill_models leaves it after a successful fetch: the model's
+        // own `think` is unset, the provider's is inherited at resolution.
+        let mut app = App::new(
+            serde_json::from_value(serde_json::json!({
+                "default": "local/server-model",
+                "providers": { "local": {
+                    "base_url": "http://127.0.0.1:1/v1",
+                    "think": { "kind": "qwen", "default": "off", "levels": ["off", "high"] },
+                    "models": [{ "id": "server-model" }]
+                } }
+            }))
+            .unwrap(),
+            ToolRegistry::new(root.clone(), skills.clone()),
+            skills,
+            tx,
+            bg,
+            map,
+            false,
+        )
+        .unwrap();
+        assert!(app.active.is_some());
+        assert_eq!(app.think.as_deref(), Some("off"));
+        // /think lists the inherited levels...
+        app.command(Command::Think(None));
+        let last = app.log.last();
+        assert!(
+            matches!(last, Some(Entry::Info(msg)) if msg.contains("off") && msg.contains("high")),
+            "/think must list the provider's levels: {:?}",
+            last.is_some()
+        );
+        // ...and switching works and reaches the run.
+        app.command(Command::Think(Some("high".into())));
+        assert_eq!(app.think.as_deref(), Some("high"));
+        assert!(app.think_patch().is_some());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

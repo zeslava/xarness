@@ -124,6 +124,10 @@ impl Log {
             &mut e.entry
         })
     }
+    #[cfg(test)]
+    pub fn last(&self) -> Option<&Entry> {
+        self.entries.last().map(|e| &e.entry)
+    }
     pub fn update_where(
         &mut self,
         mut matches: impl FnMut(&Entry) -> bool,

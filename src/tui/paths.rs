@@ -48,9 +48,6 @@ fn mention_ranges(input: &str) -> impl Iterator<Item = Range<usize>> + '_ {
 }
 
 fn mention(input: &str, cursor: usize) -> Option<Mention> {
-    if input.starts_with('/') {
-        return None;
-    }
     let cursor = byte_at(input, cursor);
     let range = mention_ranges(input).find(|r| cursor > r.start && cursor <= r.end)?;
     let raw = &input[range.start + 1..cursor];
@@ -279,7 +276,8 @@ mod tests {
         assert_eq!(m.prefix, "src/ma");
         assert_eq!(mention(s, s.chars().count()).unwrap().prefix, "../billing/");
         assert!(mention("a@example.com", 13).is_none());
-        assert!(mention("/plan @src", 10).is_none());
+        // Mentions also complete after a slash command's name.
+        assert_eq!(mention("/plan @src", 10).unwrap().prefix, "src");
         assert_eq!(
             mention("@\"my service/src/\"", 18).unwrap().prefix,
             "my service/src/"

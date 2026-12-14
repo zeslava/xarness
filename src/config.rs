@@ -61,6 +61,7 @@ pub struct ProviderConfig {
     pub base_url: String,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
+    /// The provider's models; when empty, the list is fetched from the server at startup.
     #[serde(default)]
     pub models: Vec<ModelConfig>,
     /// Inherited by models that set no `think` of their own.
@@ -88,6 +89,16 @@ pub struct ThinkConfig {
     /// Level name → fields merged into the request body as-is, since every
     /// server/model spells reasoning control differently.
     pub levels: IndexMap<String, Value>,
+}
+
+impl ThinkConfig {
+    /// Levels the server reports for `reasoning_effort`, with no client-chosen default.
+    pub(crate) fn from_reasoning_effort_levels(names: Vec<String>) -> Self {
+        Self {
+            default: None,
+            levels: effort_levels(names),
+        }
+    }
 }
 
 /// `think` accepts explicit patches, a preset name, or a list of `reasoning_effort` values.
@@ -569,6 +580,25 @@ mod tests {
                 assert_eq!(shorthand.levels, think.levels, "{kind}");
             }
         }
+    }
+
+    #[test]
+    fn server_reported_levels_build_a_think_with_no_default() {
+        let think = ThinkConfig::from_reasoning_effort_levels(vec![
+            "low".into(),
+            "medium".into(),
+            "high".into(),
+        ]);
+        assert_eq!(think.default, None);
+        assert_eq!(
+            think.levels.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["low", "medium", "high"]
+        );
+        assert_eq!(&think.levels["low"], &json!({ "reasoning_effort": "low" }));
+        assert_eq!(
+            &think.levels["high"],
+            &json!({ "reasoning_effort": "high" })
+        );
     }
 
     #[test]

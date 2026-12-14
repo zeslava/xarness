@@ -12,7 +12,7 @@ use reqwest::header::RETRY_AFTER;
 use serde_json::{Value, json};
 
 use crate::domain::message::{Message, ToolCall};
-use crate::domain::ports::{ChatRequest, ContextOverflow, LlmEvent, LlmProvider};
+use crate::domain::ports::{ChatRequest, ContextOverflow, LlmEvent, LlmProvider, RemoteModel};
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
@@ -54,7 +54,7 @@ impl LlmProvider for OpenAiProvider {
         let http = self
             .client
             .get(format!("{root}/props"))
-            .timeout(std::time::Duration::from_secs(2));
+            .timeout(Duration::from_secs(2));
         async move {
             let v: Value = http.send().await.ok()?.json().await.ok()?;
             let n = v.pointer("/default_generation_settings/n_ctx")?.as_u64()?;
@@ -62,6 +62,81 @@ impl LlmProvider for OpenAiProvider {
         }
         .boxed()
     }
+
+    /// The OpenAI-compatible list at `base_url + /models`; vLLM and llama.cpp both serve it.
+    /// A server that is unreachable or answers non-list JSON simply yields no models.
+    fn list_models(&self) -> BoxFuture<'static, Vec<RemoteModel>> {
+        let mut http = self.client.get(format!("{}/models", self.base_url));
+        if let Some(key) = &self.api_key {
+            http = http.bearer_auth(key);
+        }
+        let http = http.timeout(Duration::from_secs(2));
+        async move {
+            let Ok(resp) = http.send().await else {
+                return Vec::new();
+            };
+            let Ok(v) = resp.json::<Value>().await else {
+                return Vec::new();
+            };
+            parse_models(&v)
+        }
+        .boxed()
+    }
+
+    /// llama.cpp advertises the `reasoning_effort` values its chat template accepts at
+    /// `/props` on the server root; a server that does not report them (vLLM) yields `None`.
+    fn reasoning_effort_levels(&self) -> BoxFuture<'static, Option<Vec<String>>> {
+        let root = self.base_url.trim_end_matches("/v1");
+        let mut http = self
+            .client
+            .get(format!("{root}/props"))
+            .timeout(Duration::from_secs(2));
+        if let Some(key) = &self.api_key {
+            http = http.bearer_auth(key);
+        }
+        async move {
+            let v: Value = http.send().await.ok()?.json().await.ok()?;
+            parse_reasoning_effort_levels(&v)
+        }
+        .boxed()
+    }
+}
+
+/// `data[]` of a `/v1/models` response; entries without a usable `id` are dropped.
+fn parse_models(v: &Value) -> Vec<RemoteModel> {
+    let Some(data) = v.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    data.iter()
+        .filter_map(|m| {
+            let id = m.get("id")?.as_str()?;
+            if id.is_empty() {
+                return None;
+            }
+            Some(RemoteModel {
+                id: id.into(),
+                name: m.get("name").and_then(Value::as_str).map(str::to_string),
+                // Values above u32::MAX (never seen in practice) leave the window unset
+                // instead of panicking in debug builds.
+                context_window: m
+                    .get("max_model_len")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok()),
+            })
+        })
+        .collect()
+}
+
+/// `chat_template_caps.reasoning_effort_levels` of a `/props` response: the `reasoning_effort`
+/// values the chat template accepts. `None` when the server does not report them.
+fn parse_reasoning_effort_levels(v: &Value) -> Option<Vec<String>> {
+    let caps = v.get("chat_template_caps")?;
+    let levels = caps.get("reasoning_effort_levels")?.as_array()?;
+    let out: Vec<String> = levels
+        .iter()
+        .filter_map(|l| l.as_str().map(str::to_string))
+        .collect();
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// Delays in seconds before each retry of a transient failure.
@@ -470,6 +545,82 @@ impl DeltaAccumulator {
 mod tests {
     use super::*;
     use crate::config::ThinkConfig;
+
+    #[test]
+    fn model_list_parsing_maps_server_fields() {
+        let vllm = parse_models(&json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "Bonsai_2.5",
+                    "object": "model",
+                    "created": 1797108394,
+                    "owned_by": "vllm",
+                    "root": "nvidia/Qwen3.8-27B-NVFP4",
+                    "parent": null,
+                    "max_model_len": 200_000
+                }
+            ]
+        }));
+        assert_eq!(vllm.len(), 1);
+        assert_eq!(vllm[0].id, "Bonsai_2.5");
+        assert_eq!(vllm[0].name, None);
+        assert_eq!(vllm[0].context_window, Some(200_000));
+
+        let llama = parse_models(&json!({
+            "data": [{ "id": "PTQ1_0.gguf", "name": "PTQ1_0.gguf" }]
+        }));
+        assert_eq!(llama[0].id, "PTQ1_0.gguf");
+        assert_eq!(llama[0].name.as_deref(), Some("PTQ1_0.gguf"));
+        assert_eq!(llama[0].context_window, None);
+
+        // A context window above u32::MAX leaves the window unset instead of panicking.
+        let huge = parse_models(&json!({
+            "data": [{ "id": "huge", "max_model_len": u64::from(u32::MAX) + 1 }]
+        }));
+        assert_eq!(huge[0].context_window, None);
+
+        assert!(
+            parse_models(&json!({"data": [{"name": "no id"}, {"id": ""}, {"id": 3}]})).is_empty()
+        );
+        assert!(parse_models(&json!({"models": []})).is_empty());
+    }
+
+    #[test]
+    fn props_reasoning_levels_are_read_from_chat_template_caps() {
+        let v = json!({
+            "chat_template_caps": { "reasoning_effort_levels": ["low", "medium", "high"] }
+        });
+        assert_eq!(
+            parse_reasoning_effort_levels(&v),
+            Some(vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn props_without_reasoning_levels_report_none() {
+        // No `chat_template_caps` at all (vLLM, or a model with no reasoning template).
+        assert_eq!(
+            parse_reasoning_effort_levels(&json!({ "default_generation_settings": {} })),
+            None
+        );
+        // `chat_template_caps` present but without `reasoning_effort_levels`.
+        assert_eq!(
+            parse_reasoning_effort_levels(&json!({ "chat_template_caps": { "tools": true } })),
+            None
+        );
+        // An empty level list: the template does not render `reasoning_effort`.
+        assert_eq!(
+            parse_reasoning_effort_levels(&json!({
+                "chat_template_caps": { "reasoning_effort_levels": [] }
+            })),
+            None
+        );
+    }
 
     #[test]
     fn think_presets_serialize_into_chat_completions_requests() {

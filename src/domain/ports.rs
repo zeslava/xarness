@@ -65,10 +65,27 @@ impl std::fmt::Display for ContextOverflow {
 
 impl std::error::Error for ContextOverflow {}
 
+/// A model as reported by the server's model list; fields the server does not report are `None`.
+#[derive(Debug, Clone)]
+pub struct RemoteModel {
+    pub id: String,
+    pub name: Option<String>,
+    /// vLLM reports it as `max_model_len`; llama.cpp's list has no such field.
+    pub context_window: Option<u32>,
+}
+
 pub trait LlmProvider: Send + Sync {
     fn stream(&self, req: ChatRequest) -> BoxStream<'static, anyhow::Result<LlmEvent>>;
     /// Context size the server is actually running with, if it exposes one.
     fn context_window(&self) -> BoxFuture<'static, Option<u32>> {
+        async { None }.boxed()
+    }
+    /// The models the server offers, if its API lists them.
+    fn list_models(&self) -> BoxFuture<'static, Vec<RemoteModel>> {
+        async { Vec::new() }.boxed()
+    }
+    /// The `reasoning_effort` values the server's chat template accepts, if it reports them.
+    fn reasoning_effort_levels(&self) -> BoxFuture<'static, Option<Vec<String>>> {
         async { None }.boxed()
     }
 }

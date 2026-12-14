@@ -23,6 +23,7 @@ use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use tokio::sync::mpsc;
 
+use crate::adapters;
 use crate::adapters::mcp;
 use crate::config::Config;
 use crate::skills::Skills;
@@ -30,11 +31,13 @@ use crate::tools::ToolRegistry;
 use app::App;
 
 pub async fn run(
-    config: Config,
+    mut config: Config,
     tools: ToolRegistry,
     skills: Arc<Skills>,
     resume: bool,
 ) -> Result<()> {
+    // Providers with no explicit model list ask the server for one.
+    adapters::fill_models(&mut config).await;
     let (tx, rx) = mpsc::unbounded_channel();
     let (mcp_tx, mcp_rx) = mpsc::unbounded_channel();
     let (job_tx, job_rx) = mpsc::unbounded_channel();
