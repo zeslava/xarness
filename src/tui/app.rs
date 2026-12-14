@@ -180,9 +180,7 @@ impl App {
     /// Anything else (e.g. a path like `/home/…`) is regular user input.
     fn is_known_command(&self, cmd: &Command) -> bool {
         match cmd {
-            Command::Other { name, .. } => {
-                self.skills.get(name).is_some_and(is_command)
-            }
+            Command::Other { name, .. } => self.skills.get(name).is_some_and(is_command),
             _ => true,
         }
     }
