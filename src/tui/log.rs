@@ -24,6 +24,7 @@ enum EntryText {
     Static(Text<'static>),
     Markdown {
         doc: markdown::Document,
+        compact: bool,
         layout: RefCell<Option<(u16, Text<'static>)>>,
     },
 }
@@ -31,8 +32,9 @@ enum EntryText {
 impl EntryText {
     fn new(entry: &Entry) -> Self {
         match entry {
-            Entry::Assistant(text) => Self::Markdown {
+            Entry::Assistant(text) | Entry::CompactSummary(text) => Self::Markdown {
                 doc: markdown::parse(text),
+                compact: matches!(entry, Entry::CompactSummary(_)),
                 layout: RefCell::new(None),
             },
             _ => Self::Static(ui::log_text(std::slice::from_ref(entry), u16::MAX)),
@@ -42,13 +44,21 @@ impl EntryText {
     fn render(&self, width: u16) -> Text<'static> {
         match self {
             Self::Static(text) => text.clone(),
-            Self::Markdown { doc, layout } => {
+            Self::Markdown {
+                doc,
+                compact,
+                layout,
+            } => {
                 if let Some((cached_width, text)) = &*layout.borrow()
                     && *cached_width == width
                 {
                     return text.clone();
                 }
                 let mut text = doc.render(width);
+                if *compact {
+                    text.lines.insert(0, ui::compact_separator(width));
+                    text.lines.insert(1, Line::default());
+                }
                 text.lines.push(Default::default());
                 *layout.borrow_mut() = Some((width, text.clone()));
                 text

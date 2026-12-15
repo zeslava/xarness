@@ -76,6 +76,7 @@ impl Selection {
 pub enum Entry {
     User(String),
     Assistant(String),
+    CompactSummary(String),
     /// `agent` is the label of the subagent making the call.
     Tool {
         name: String,
@@ -1804,9 +1805,16 @@ impl App {
             AgentEvent::RetryFinished { .. } => {}
             AgentEvent::TextDelta(t) => {
                 self.set_phase(Phase::Writing);
-                match self.log.last_mut() {
-                    Some(Entry::Assistant(s)) => s.push_str(&t),
-                    _ => self.push_log(Entry::Assistant(t)),
+                if self.compacting {
+                    match self.log.last_mut() {
+                        Some(Entry::CompactSummary(s)) => s.push_str(&t),
+                        _ => self.push_log(Entry::CompactSummary(t)),
+                    }
+                } else {
+                    match self.log.last_mut() {
+                        Some(Entry::Assistant(s)) => s.push_str(&t),
+                        _ => self.push_log(Entry::Assistant(t)),
+                    }
                 }
             }
             AgentEvent::Thinking => self.set_phase(Phase::Thinking),

@@ -714,6 +714,10 @@ fn kilo(n: u32) -> String {
     }
 }
 
+pub(super) fn compact_separator(width: u16) -> Line<'static> {
+    Line::styled("─".repeat(width as usize), Style::new().fg(Color::DarkGray))
+}
+
 pub(super) fn log_text(log: &[Entry], width: u16) -> Text<'static> {
     let mut lines: Vec<Line> = Vec::new();
     for entry in log.iter() {
@@ -724,7 +728,13 @@ pub(super) fn log_text(log: &[Entry], width: u16) -> Text<'static> {
                     lines.push(Line::from(format!("{prefix}{l}")).bold().fg(Color::Blue));
                 }
             }
-            Entry::Assistant(t) => lines.extend(markdown::parse(t).render(width).lines),
+            Entry::Assistant(t) | Entry::CompactSummary(t) => {
+                if matches!(entry, Entry::CompactSummary(_)) {
+                    lines.push(compact_separator(width));
+                    lines.push(Line::default());
+                }
+                lines.extend(markdown::parse(t).render(width).lines);
+            }
             Entry::Tool {
                 name,
                 arguments,
