@@ -21,7 +21,7 @@ struct Args {
 }
 
 /// Small models send either a list, one comma- or space-separated string, or a list stringified
-/// as JSON (`["a", "b"]`); identifiers never contain whitespace, commas, brackets or quotes.
+/// as JSON (`["a", "b"]`). Markdown headings instead keep their exact text.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Names {
@@ -30,6 +30,49 @@ enum Names {
 }
 
 impl Names {
+    fn exact_queries(&self) -> Vec<&str> {
+        match self {
+            Names::One(s) => vec![s.trim()],
+            Names::Many(v) => v
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        }
+    }
+
+    fn for_path(&self, path: &str) -> Vec<&str> {
+        if is_markdown(path) {
+            self.exact_queries()
+        } else {
+            self.queries()
+        }
+    }
+
+    fn missing<'a>(&'a self, seen: &[&str]) -> Vec<&'a str> {
+        self.exact_queries()
+            .into_iter()
+            .flat_map(|query| {
+                if seen.contains(&query) {
+                    return Vec::new();
+                }
+                let parts: Vec<_> = query
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .map(|s| s.trim_matches(|c: char| "[]\"'`".contains(c)))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.iter().any(|part| seen.contains(part)) {
+                    parts
+                        .into_iter()
+                        .filter(|part| !seen.contains(part))
+                        .collect()
+                } else {
+                    vec![query]
+                }
+            })
+            .collect()
+    }
+
     fn queries(&self) -> Vec<&str> {
         let sep = |c: char| c == ',' || c.is_whitespace();
         let parts: Vec<&str> = match self {
@@ -61,7 +104,7 @@ impl Tool for ReadSymbol {
                             { "type": "string" },
                             { "type": "array", "items": { "type": "string" } }
                         ],
-                        "description": "Exact definition name or list of names. Scope-qualified names from the repo map are accepted; scope separators may be `.` or `::`."
+                        "description": "Exact definition name or list of names. Scope-qualified names from the repo map are accepted; scope separators may be `.` or `::`. For Markdown, use the exact heading text (including spaces); pass an array for multiple headings."
                     }
                 },
                 "required": ["path"]
@@ -89,7 +132,7 @@ impl ReadSymbol {
                     a.path
                 );
             };
-            return search_dir(&path, root, &names.queries(), &a.path);
+            return search_dir(&path, root, &names, &a.path);
         }
         let Some(config) = repomap::languages().for_path(&a.path) else {
             bail!("unsupported language for {}; use read_file", a.path);
@@ -100,12 +143,12 @@ impl ReadSymbol {
             // An outline of a small file is about as long as the file and costs another round trip.
             None if src.lines().count() <= SMALL_FILE_LINES => Ok(numbered(&src)),
             None => Ok(outline(&defs)),
-            Some(names) => source(&src, &defs, &names.queries(), &a.path),
+            Some(names) => source(&src, &defs, &names.for_path(&a.path), &a.path),
         }
     }
 }
 
-fn search_dir(dir: &Path, root: &Path, queries: &[&str], dir_arg: &str) -> Result<String> {
+fn search_dir(dir: &Path, root: &Path, names: &Names, dir_arg: &str) -> Result<String> {
     let langs = repomap::languages();
     let mut ctx = TagsContext::new();
     let mut out = String::new();
@@ -124,6 +167,7 @@ fn search_dir(dir: &Path, root: &Path, queries: &[&str], dir_arg: &str) -> Resul
             continue;
         };
         let defs = repomap::defs(&mut ctx, config, &src);
+        let queries = names.for_path(&path);
         let hits: Vec<&str> = queries
             .iter()
             .copied()
@@ -138,9 +182,9 @@ fn search_dir(dir: &Path, root: &Path, queries: &[&str], dir_arg: &str) -> Resul
         }
         out.push_str(&source(&src, &defs, &hits, &path)?);
     }
-    let missing: Vec<String> = queries
-        .iter()
-        .filter(|q| !seen.contains(q))
+    let missing: Vec<String> = names
+        .missing(&seen)
+        .into_iter()
         .map(|q| format!("`{q}`"))
         .collect();
     if out.is_empty() {
@@ -217,7 +261,7 @@ fn source(src: &str, defs: &[Def], queries: &[&str], path: &str) -> Result<Strin
         .iter()
         .map(|d| {
             let mut start = d.start;
-            while start > 1 && is_preamble(lines[start - 2], hash_comments) {
+            while !is_markdown(path) && start > 1 && is_preamble(lines[start - 2], hash_comments) {
                 start -= 1;
             }
             (start, d.end)
@@ -258,7 +302,17 @@ fn source(src: &str, defs: &[Def], queries: &[&str], path: &str) -> Result<Strin
     Ok(out)
 }
 
+fn is_markdown(path: &str) -> bool {
+    matches!(
+        Path::new(path).extension().and_then(|e| e.to_str()),
+        Some("md" | "markdown")
+    )
+}
+
 pub(super) fn matches(d: &Def, query: &str) -> bool {
+    if d.name == query || d.qualified_name == query {
+        return true;
+    }
     let query = query.replace("::", ".");
     let name = d.qualified_name.replace("::", ".");
     name == query || name.ends_with(&format!(".{query}")) || d.name == query
@@ -282,6 +336,46 @@ mod tests {
     fn defs() -> Vec<Def> {
         let config = repomap::languages().for_path("x.rs").unwrap();
         repomap::defs(&mut TagsContext::new(), config, SRC)
+    }
+
+    #[test]
+    fn markdown_reads_whole_sections_by_heading_in_files_and_directories() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        root.file("guide.md", "# Guide\n\n## Getting started\nRead this.\n### Подраздел 🦀\nKeep this too.\n\n## Other section\nDo not include this.\n");
+        root.file("notes.markdown", "Other title\n===========\nOther body.\n");
+        let tool = ReadSymbol;
+        for path in ["guide.md", "."] {
+            for name in [json!("Getting started"), json!(["Guide.Getting started"])] {
+                let out = tool
+                    .call(json!({"path": path, "name": name}), &root.0)
+                    .unwrap();
+                assert!(out.contains("Read this."), "{out}");
+                assert!(out.contains("Keep this too."), "{out}");
+                assert!(!out.contains("Other section"), "{out}");
+                assert!(!out.contains("no definition"), "{out}");
+            }
+        }
+        let out = tool
+            .call(
+                json!({"path": ".", "name": ["Getting started", "Other title", "Missing heading"]}),
+                &root.0,
+            )
+            .unwrap();
+        assert!(out.contains("Other body."), "{out}");
+        assert!(out.contains("no definition `Missing heading`"), "{out}");
+        let out = tool
+            .call(
+                json!({"path": "guide.md", "name": "Getting started"}),
+                &root.0,
+            )
+            .unwrap();
+        assert!(
+            out.starts_with("guide.md:3-7 [Guide.Getting started]"),
+            "{out}"
+        );
+        let map = repomap::build(&root.0).unwrap().text;
+        assert!(map.contains("Guide.Getting started"), "{map}");
+        assert!(map.contains("Other title"), "{map}");
     }
 
     #[test]

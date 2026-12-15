@@ -318,7 +318,98 @@ fn tags(
     if config.language == tree_sitter_svelte_ng::LANGUAGE.into() {
         return svelte_tags(ctx, config, src);
     }
+    if config.language == tree_sitter_md::LANGUAGE.into() {
+        return (markdown_defs(config, src), Vec::new());
+    }
     code_tags(ctx, config, src, skip_tests)
+}
+
+/// Section nodes do not delimit Setext headings, so derive section bounds from heading levels.
+fn markdown_defs(config: &TagsConfiguration, src: &str) -> Vec<Def> {
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&config.language).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(src, None) else {
+        return Vec::new();
+    };
+    let mut pending = vec![tree.root_node()];
+    let mut headings = Vec::new();
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "atx_heading" | "setext_heading" => headings.push(node),
+            "document" | "section" => {
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor));
+            }
+            // Headings in block quotes, lists, and code blocks are not document sections.
+            _ => {}
+        }
+    }
+    headings.sort_by_key(|node| node.start_byte());
+    let last_line = src.lines().count();
+    let mut defs: Vec<Def> = Vec::new();
+    let mut parents: Vec<(usize, usize)> = Vec::new();
+    for heading in headings {
+        let mut cursor = heading.walk();
+        let level = heading
+            .named_children(&mut cursor)
+            .find_map(|child| match child.kind() {
+                "atx_h1_marker" | "setext_h1_underline" => Some(1),
+                "atx_h2_marker" | "setext_h2_underline" => Some(2),
+                "atx_h3_marker" => Some(3),
+                "atx_h4_marker" => Some(4),
+                "atx_h5_marker" => Some(5),
+                "atx_h6_marker" => Some(6),
+                _ => None,
+            })
+            .unwrap_or(1);
+        while let Some(&(parent_level, index)) = parents.last() {
+            if parent_level < level {
+                break;
+            }
+            defs[index].end = heading.start_position().row;
+            parents.pop();
+        }
+        let Some(content) = heading.child_by_field_name("heading_content") else {
+            continue;
+        };
+        let mut title = src[content.byte_range()].trim();
+        if heading.kind() == "atx_heading" {
+            let without_closing = title.trim_end_matches('#');
+            if without_closing.is_empty() || without_closing.ends_with(char::is_whitespace) {
+                title = without_closing.trim_end();
+            }
+        }
+        let name = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            continue;
+        }
+        let parent = parents.last().map(|&(_, index)| &defs[index]);
+        let qualified_name =
+            parent.map_or_else(|| name.clone(), |d| format!("{}.{name}", d.qualified_name));
+        let text = crate::tools::clip(&format!("{} {name}", "#".repeat(level)), MAX_LINE_CHARS)
+            .into_owned();
+        let def = Def {
+            line: heading.start_position().row + 1,
+            name_byte: content.start_byte() + src[content.byte_range()].len()
+                - src[content.byte_range()].trim_start().len(),
+            start: heading.start_position().row + 1,
+            end: last_line,
+            name,
+            qualified_name,
+            text,
+            parent: parent.map(|d| d.text.clone()),
+            depth: if parent.is_some() {
+                Depth::Member
+            } else {
+                Depth::TopLevel
+            },
+        };
+        parents.push((level, defs.len()));
+        defs.push(def);
+    }
+    defs
 }
 
 /// Parse the component structurally, then use the existing tag queries for embedded scripts.
@@ -565,6 +656,11 @@ const BASH_QUERY: &str = "(function_definition name: (word) @name) @definition.f
 const SVELTE_QUERY: &str =
     "(snippet_statement (snippet_start (snippet_name) @name)) @definition.function";
 
+const MARKDOWN_QUERY: &str = r#"
+(section (atx_heading heading_content: (inline) @name)) @definition.section
+(section (setext_heading heading_content: (paragraph) @name)) @definition.section
+"#;
+
 pub(crate) struct Languages {
     rust: Option<TagsConfiguration>,
     go: Option<TagsConfiguration>,
@@ -574,6 +670,7 @@ pub(crate) struct Languages {
     python: Option<TagsConfiguration>,
     bash: Option<TagsConfiguration>,
     svelte: Option<TagsConfiguration>,
+    markdown: Option<TagsConfiguration>,
 }
 
 impl Languages {
@@ -611,6 +708,7 @@ impl Languages {
             ),
             bash: config(tree_sitter_bash::LANGUAGE.into(), BASH_QUERY),
             svelte: config(tree_sitter_svelte_ng::LANGUAGE.into(), SVELTE_QUERY),
+            markdown: config(tree_sitter_md::LANGUAGE.into(), MARKDOWN_QUERY),
         }
     }
 
@@ -625,6 +723,7 @@ impl Languages {
             "py" | "pyi" => self.python.as_ref(),
             "sh" | "bash" => self.bash.as_ref(),
             "svelte" => self.svelte.as_ref(),
+            "md" | "markdown" => self.markdown.as_ref(),
             _ => None,
         }
     }
@@ -645,6 +744,39 @@ mod tests {
         assert!(langs.python.is_some());
         assert!(langs.bash.is_some());
         assert!(langs.svelte.is_some());
+        assert!(langs.markdown.is_some());
+    }
+
+    #[test]
+    fn markdown_sections_have_scopes_and_exclude_headings_inside_code() {
+        let src = "# Guide\nintro\n\n## Getting started\nbody\n### Установка 🦀\nnested\n\n```md\n# fake heading\n```\n\n## Next ###\nlast\n\nAppendix\n========\nend\n";
+        let defs = defs(
+            &mut TagsContext::new(),
+            languages().for_path("guide.md").unwrap(),
+            src,
+        );
+        assert_eq!(
+            defs.iter()
+                .map(|d| d.qualified_name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Guide",
+                "Guide.Getting started",
+                "Guide.Getting started.Установка 🦀",
+                "Guide.Next",
+                "Appendix"
+            ]
+        );
+        let getting_started = &defs[1];
+        assert_eq!(getting_started.start, 4);
+        assert_eq!(getting_started.end, 12);
+        assert_eq!(
+            &src[getting_started.name_byte..][.."Getting started".len()],
+            "Getting started"
+        );
+        assert_eq!(defs[4].start, 16);
+        assert_eq!(defs[4].end, 18);
+        assert!(languages().for_path("guide.markdown").is_some());
     }
 
     #[test]
