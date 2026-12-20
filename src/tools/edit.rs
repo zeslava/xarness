@@ -76,7 +76,7 @@ impl Tool for EditFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit_file".into(),
-            description: "Replace whole lines by number. Prefer this for blocks. First obtain complete lines via read. Output from run, grep or diff does not count. If an edit returns numbered lines, review them before retrying. Group disjoint edits to one file together using the original line numbers. They run bottom to top.".into(),
+            description: "Replace whole lines by number. Prefer this for blocks. First obtain complete lines via read. Output from run, grep or diff does not count. If the range was not fully read, no edit is made and the numbered lines are returned for review. Group disjoint edits to one file together using the original line numbers. They run bottom to top.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

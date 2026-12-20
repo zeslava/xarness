@@ -132,7 +132,7 @@ impl Tool for Diff {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "diff".into(),
-            description: "Local Git changes vs HEAD (staged and unstaged). No arguments lists files, counts, definitions and untracked paths. Batch paths for review. Large patches default to a hunk index.".into(),
+            description: "Local Git changes vs HEAD (staged and unstaged). No arguments lists files, counts, definitions and untracked paths. Batch paths for review. Large patches default to a hunk index; request the full patch with mode=patch or the hunks of one definition with symbol.".into(),
             parameters: json!({
                 "type":"object",
                 "properties":{

@@ -34,7 +34,7 @@ impl Tool for Read {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".into(),
-            description: "Read files or definitions. Give path, symbol, or both. Prefer symbol for known names. Path alone shows an outline for structured files over 4096 bytes, otherwise text. For source lines use offset and optional limit instead of symbol or outline.".into(),
+            description: "Read files or definitions. Give path, symbol, or both. Prefer symbol for known names. Path alone shows an outline for structured files over 4096 bytes, otherwise text. For source lines use offset and optional limit instead of symbol or outline. Truncated results include the next offset and, for partial lines, column.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
