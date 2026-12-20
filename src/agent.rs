@@ -19,7 +19,7 @@ use crate::domain::message::{Access, Message, ToolCall};
 use crate::domain::ports::{ChatRequest, ContextOverflow, LlmEvent, LlmProvider};
 use crate::metrics;
 use crate::subagents::{self, Subagent, Subagents};
-use crate::tools::{self, SKILL_TOOL, ToolRegistry};
+use crate::tools::{self, MAX_TOOL_OUTPUT, MIN_TOOL_OUTPUT, SKILL_TOOL, ToolRegistry};
 
 /// Ephemeral identity; labels may recur within the same session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -400,13 +400,15 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
     let mut retry_sequence = 0;
     let mut context_window = match r.model.context_window {
         Some(c) => Some(c),
-        None => r.provider.context_window().await,
+        None => r.provider.context_window(&r.model.id).await,
     };
     let mut window_origin = window_source(r, context_window).to_string();
     // Server-reported prompt size / our char-based estimate; corrects the estimator per model.
     let mut scale = r.token_scale;
     let mut retried = false;
+    let mut server_rejected = false;
     let mut steps = 0;
+    let mut reads = metrics::ReadTracker::new();
     let mut cut_offs = 0;
     let mut refused = false;
     let mut forced = false;
@@ -500,7 +502,7 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
         stats.messages = messages.len();
         let prompt = (estimated as f64 * scale).ceil() as u32;
         if let Some(window) = context_window
-            && prompt.saturating_add(reserve) > window
+            && (std::mem::take(&mut server_rejected) || prompt.saturating_add(reserve) > window)
         {
             // Keep the prefix stable while it fits. Before stopping, reclaim only ephemeral
             // reasoning from earlier steps; keep the latest step's reasoning for continuity.
@@ -562,6 +564,7 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
                     tool_calls,
                     prompt_tokens,
                     completion_tokens,
+                    reasoning_tokens,
                     cached_tokens,
                     truncated: t,
                 }) => {
@@ -571,6 +574,7 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
                     truncated = t;
                     stats.prompt_tokens = prompt_tokens;
                     stats.completion_tokens = completion_tokens;
+                    stats.reasoning_tokens = reasoning_tokens;
                     stats.cached_tokens = cached_tokens;
                     if let Some(n) = prompt_tokens {
                         scale = n as f64 / estimated as f64;
@@ -603,6 +607,7 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
                             context_window.map_or(o.context_window, |c| c.min(o.context_window)),
                         );
                         retried = true;
+                        server_rejected = true;
                         stats.outcome = "context_overflow".into();
                         stats.prompt_tokens = Some(o.prompt_tokens);
                         stats.context_window = context_window;
@@ -680,11 +685,9 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
             outputs
         };
         for (c, (output, is_error)) in calls.iter().zip(outputs) {
-            stats.tools.push(metrics::ToolRun {
-                name: c.name.clone(),
-                error: is_error,
-                bytes: output.len(),
-            });
+            stats
+                .tools
+                .push(reads.record(r.tools.root(), steps, c, &output, is_error));
             batch.push(Message::Tool {
                 call_id: c.id.clone(),
                 content: output,
@@ -704,7 +707,7 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
 }
 
 /// With `parallel`, consecutive `agent` calls form one group and run in parallel; any other call
-/// is a group of its own, so calls with side effects keep their order.
+/// is a group of its own. Independent line edits are ordered separately in run_calls.
 fn call_groups(calls: &[ToolCall], parallel: bool) -> Vec<Range<usize>> {
     let mut groups: Vec<Range<usize>> = Vec::new();
     for (i, c) in calls.iter().enumerate() {
@@ -732,14 +735,13 @@ async fn run_calls(
     let start = |c: &ToolCall| {
         sink(AgentEvent::ToolStart {
             name: c.name.clone(),
-            arguments: c.arguments.clone(),
+            arguments: tools::display_arguments(r.tools.root(), &r.history, c),
             agent: None,
         })
     };
-    let repeats: Vec<bool> = (0..calls.len())
-        .map(|i| repeated(r, &calls[..i], &calls[i]))
-        .collect();
-    let mut out = Vec::with_capacity(calls.len());
+    // Execution can be bottom-up, but the committed results must match call IDs in model order.
+    let order = tools::edit_order(r.tools.root(), calls);
+    let mut out = vec![(String::new(), false); calls.len()];
     let mut declined = 0;
     for range in call_groups(calls, r.agents.parallel) {
         let group = &calls[range.clone()];
@@ -749,64 +751,95 @@ async fn run_calls(
                 let label = (group.len() > 1).then(|| format!("#{}", k + 1));
                 delegate(r, c, label, sink)
             });
-            for result in join_all(runs).await {
-                out.push(finish(r, subagents::TOOL, result, cap, sink));
+            for (i, result) in range.zip(join_all(runs).await) {
+                out[i] = finish(r, subagents::TOOL, result, cap, sink);
             }
         } else {
-            for (c, &repeat) in group.iter().zip(&repeats[range]) {
+            for &i in &order[range] {
+                let c = &calls[i];
                 start(c);
                 // The refusal of a repeat is only for the model: the user gets an empty,
                 // non-error result, which ends the call without logging anything.
-                if repeat {
+                if let Some(output) = repeat_error(r, &calls[..i], &out[..i], c) {
                     sink(AgentEvent::ToolResult {
                         output: String::new(),
                         is_error: false,
                         agent: None,
                     });
-                    let output = "error: this exact call was already made in this turn and \
-                                  nothing has changed since; use its result above instead of \
-                                  repeating it";
-                    out.push((output.to_string(), true));
+                    out[i] = (output, true);
                     continue;
                 }
-                let result = call_tool(r, c, sink).await;
+                let result = call_tool(r, c, sink, cap).await;
                 if result.as_ref().is_err_and(|e| e.is::<PlanDeclined>()) {
                     declined += 1;
                 }
-                out.push(finish(r, &c.name, result, cap, sink));
+                out[i] = finish(r, &c.name, result, cap, sink);
             }
         }
     }
     (out, declined)
 }
 
-/// Whether `c` repeats a read-only call made earlier in this turn, with no mutating call since.
-/// Small models loop on such calls although the earlier result is still in context.
-fn repeated(r: &Run, earlier: &[ToolCall], c: &ToolCall) -> bool {
+/// Match calls and results by position within each committed batch. Stop at a
+/// mutation or turn boundary, and never re-read a file just to suggest a symbol.
+fn repeat_error(
+    r: &Run,
+    earlier: &[ToolCall],
+    outputs: &[(String, bool)],
+    c: &ToolCall,
+) -> Option<String> {
     let changes =
         |p: &ToolCall| p.name == subagents::TOOL || r.tools.call_is_mutating(&p.name, &p.arguments);
     if changes(c) {
-        return false;
+        return None;
     }
     let turn = r
         .history
         .iter()
+        .enumerate()
         .rev()
-        .take_while(|m| !matches!(m, Message::User(_)))
-        .filter_map(|m| match m {
-            Message::Assistant { tool_calls, .. } => Some(tool_calls.iter().rev()),
+        .take_while(|(_, m)| !matches!(m, Message::User(_)))
+        .filter_map(|(i, m)| match m {
+            Message::Assistant { tool_calls, .. } => {
+                Some(tool_calls.iter().enumerate().rev().map(move |(j, call)| {
+                    let result = match r.history.get(i + 1 + j) {
+                        Some(Message::Tool { call_id, content }) if call_id == &call.id => {
+                            content.as_str()
+                        }
+                        _ => "",
+                    };
+                    (call, result)
+                }))
+            }
             _ => None,
         })
         .flatten();
-    for p in earlier.iter().rev().chain(turn) {
+    let batch = earlier
+        .iter()
+        .zip(outputs)
+        .rev()
+        .map(|(call, (s, _))| (call, s.as_str()));
+    for (p, result) in batch.chain(turn) {
         if p.name == c.name && same_args(&p.arguments, &c.arguments) {
-            return true;
+            if c.name == "read" {
+                let prefix = "error: already returned ";
+                let header = result.strip_prefix(prefix).unwrap_or(result);
+                if header.starts_with("[outline of ") {
+                    return Some(format!("{prefix}{}", header.lines().next().unwrap()));
+                }
+            }
+            return Some(
+                "error: this exact call was already made in this turn and \
+                         nothing has changed since; use its result above instead of \
+                         repeating it"
+                    .into(),
+            );
         }
         if changes(p) {
-            return false;
+            return None;
         }
     }
-    false
+    None
 }
 
 fn same_args(a: &str, b: &str) -> bool {
@@ -831,8 +864,8 @@ fn finish(
     let original_bytes = output.len();
     let output = match name {
         SKILL_TOOL if !is_error => output,
-        "read_file" if !is_error => cap_read(output, cap, r.tools.root()),
-        "read_symbol" if !is_error => cap_symbol(output, cap, r.tools.root()),
+        "read" | "read_file" if !is_error => cap_read(output, cap, r.tools.root()),
+        "diff" | "read_symbol" if !is_error => cap_symbol(output, cap, r.tools.root()),
         _ => cap_output(output, cap, r.tools.root()),
     };
     if original_bytes > cap && (name != SKILL_TOOL || is_error) {
@@ -861,7 +894,7 @@ fn check_elided(c: &ToolCall) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn call_tool(r: &Run, c: &ToolCall, sink: &Sink) -> anyhow::Result<String> {
+async fn call_tool(r: &Run, c: &ToolCall, sink: &Sink, cap: usize) -> anyhow::Result<String> {
     check_elided(c)?;
     if c.name == subagents::TOOL {
         bail!("subagents cannot start other agents");
@@ -883,7 +916,11 @@ async fn call_tool(r: &Run, c: &ToolCall, sink: &Sink) -> anyhow::Result<String>
         let (reply, answer) = oneshot::channel();
         sink(AgentEvent::Approve {
             name: name.clone(),
-            arguments: arguments.clone(),
+            arguments: if c.name == "edit_file" {
+                tools::display_arguments(r.tools.root(), &r.history, c)
+            } else {
+                arguments.clone()
+            },
             agent: None,
             reply,
         });
@@ -892,7 +929,11 @@ async fn call_tool(r: &Run, c: &ToolCall, sink: &Sink) -> anyhow::Result<String>
         Answer::Yes
     };
     match answer {
-        Answer::Yes => r.tools.run(r.access, allow, &name, &arguments).await,
+        Answer::Yes => {
+            r.tools
+                .run_with_history(r.access, allow, &name, &arguments, &r.history, cap)
+                .await
+        }
         Answer::No(reason) if r.access == Access::Plan && r.tools.is_mutating(&name) => {
             Err(PlanDeclined(reason).into())
         }
@@ -1195,7 +1236,7 @@ pub async fn compact(
 ) {
     let context_window = match r.model.context_window {
         Some(c) => Some(c),
-        None => r.provider.context_window().await,
+        None => r.provider.context_window(&r.model.id).await,
     };
     let sink: Sink = Arc::new(move |ev| {
         let _ = tx.send((run_id, ev));
@@ -1226,6 +1267,54 @@ async fn summarize_history(
     window: Option<u32>,
     sink: &Sink,
 ) -> anyhow::Result<String> {
+    let mut server_window = None;
+    loop {
+        let (mut req, tool_tokens) = summary_request(r, focus);
+        let reserve = req.max_tokens.unwrap_or(DEFAULT_OUTPUT_RESERVE);
+        let mut estimated = tool_tokens + req.messages.iter().map(message_tokens).sum::<usize>();
+        let prompt = (estimated as f64 * r.token_scale).ceil() as u32;
+        // Keep the cached prefix when possible. The summary starts a new user turn,
+        // so all reasoning in this private copy is disposable under pressure.
+        let pressure =
+            server_window.is_some() || window.is_some_and(|w| prompt.saturating_add(reserve) > w);
+        if pressure {
+            clear_reasoning(&mut req.messages);
+            estimated = tool_tokens + req.messages.iter().map(message_tokens).sum::<usize>();
+        }
+        let stats = metrics::Request {
+            compact: true,
+            context_window: server_window.or(window),
+            window_source: if server_window.is_some() {
+                "server_error"
+            } else {
+                window_source(r, window)
+            }
+            .into(),
+            output_reserve: reserve,
+            max_tokens: req.max_tokens,
+            estimate_scale: r.token_scale,
+            messages: req.messages.len(),
+            estimated,
+            context: breakdown(&[("tool_specs", tool_tokens)], &req.messages),
+            ..metrics::Request::new()
+        };
+        let can_retry = !pressure
+            && req.messages.iter().any(
+                |m| matches!(m, Message::Assistant { reasoning, .. } if !reasoning.is_empty()),
+            );
+        let result = send_summary(r, req, stats, sink).await;
+        if can_retry
+            && let Err(e) = &result
+            && let Some(o) = e.downcast_ref::<ContextOverflow>()
+        {
+            server_window = Some(o.context_window);
+            continue;
+        }
+        return result;
+    }
+}
+
+fn summary_request(r: &Run, focus: Option<&str>) -> (ChatRequest, usize) {
     let system = system_prompt(
         r.access,
         &r.tools,
@@ -1257,19 +1346,6 @@ async fn summarize_history(
         request.push_str(&format!("\nFocus on: {focus}"));
     }
     messages.push(Message::User(request));
-    let mut stats = metrics::Request {
-        compact: true,
-        context_window: window,
-        window_source: window_source(r, window).into(),
-        output_reserve: r.model.max_tokens.unwrap_or(DEFAULT_OUTPUT_RESERVE),
-        max_tokens: r.model.max_tokens,
-        estimate_scale: r.token_scale,
-        messages: messages.len(),
-        estimated: tool_tokens + messages.iter().map(message_tokens).sum::<usize>(),
-        context: breakdown(&[("tool_specs", tool_tokens)], &messages),
-        ..metrics::Request::new()
-    };
-    sink(AgentEvent::RequestStarted(Box::new(stats.clone())));
     let req = ChatRequest {
         model: r.model.id.clone(),
         max_tokens: r.model.max_tokens,
@@ -1278,6 +1354,16 @@ async fn summarize_history(
         tools,
         extra: r.extra.clone(),
     };
+    (req, tool_tokens)
+}
+
+async fn send_summary(
+    r: &Run,
+    req: ChatRequest,
+    mut stats: metrics::Request,
+    sink: &Sink,
+) -> anyhow::Result<String> {
+    sink(AgentEvent::RequestStarted(Box::new(stats.clone())));
     let started = Instant::now();
     let mut stream = r.provider.stream(req);
     let mut summary = String::new();
@@ -1300,11 +1386,13 @@ async fn summarize_history(
                 tool_calls,
                 prompt_tokens,
                 completion_tokens,
+                reasoning_tokens,
                 cached_tokens,
             }) => {
                 done = true;
                 stats.prompt_tokens = prompt_tokens;
                 stats.completion_tokens = completion_tokens;
+                stats.reasoning_tokens = reasoning_tokens;
                 stats.cached_tokens = cached_tokens;
                 if truncated {
                     failure = Some(anyhow!("summary cut off at max_tokens"));
@@ -1417,7 +1505,7 @@ fn breakdown(system: &[(&str, usize)], history: &[Message]) -> BTreeMap<String, 
                 for c in tool_calls {
                     names.insert(&c.id, &c.name);
                     add(
-                        "tool_args",
+                        &format!("tool_args:{}", c.name),
                         estimate_tokens(&c.name) + estimate_tokens(&c.arguments),
                     );
                 }
@@ -1447,8 +1535,12 @@ fn prune_reasoning(history: &mut [Message]) -> (usize, usize) {
         .rposition(|m| matches!(m, Message::Assistant { .. }))
         .filter(|&i| i > turn)
         .unwrap_or(history.len());
+    (before, clear_reasoning(&mut history[..before]))
+}
+
+fn clear_reasoning(history: &mut [Message]) -> usize {
     let mut reclaimed = 0;
-    for message in &mut history[..before] {
+    for message in history {
         if let Message::Assistant { reasoning, .. } = message
             && !reasoning.is_empty()
         {
@@ -1456,7 +1548,7 @@ fn prune_reasoning(history: &mut [Message]) -> (usize, usize) {
             reasoning.clear();
         }
     }
-    (before, reclaimed)
+    reclaimed
 }
 
 fn window_source(r: &Run, window: Option<u32>) -> &'static str {
@@ -1469,15 +1561,12 @@ fn window_source(r: &Run, window: Option<u32>) -> &'static str {
     }
 }
 
-/// Backstop for tools that return more than their own limits should allow.
-const MAX_TOOL_OUTPUT: usize = 16_000;
 /// With a small context window one output may take at most this fraction of it, so a single
 /// read does not crowd out the rest of the turn.
 const OUTPUT_WINDOW_SHARE: f64 = 0.15;
 /// The outputs of one response together may take at most this fraction of the room the window
 /// has left, the rest is for later steps of the turn.
 const OUTPUT_FREE_SHARE: f64 = 0.5;
-const MIN_TOOL_OUTPUT: usize = 4_000;
 
 /// Per output, in bytes. `free` is the window's room in tokens after this response and the
 /// next one's reserve; `scale` converts the char-based estimate to server tokens.
@@ -1519,7 +1608,7 @@ fn cut_call_markup(text: &mut String) {
     }
 }
 
-/// `read_file` output is cut to whole lines from its start, with the offset to continue at: the
+/// Numbered `read` output is cut to whole lines from its start, with the offset to continue at: the
 /// file is already on disk, and a spilled copy would only be read whole and cut again.
 fn cap_read(s: String, cap: usize, root: &Path) -> String {
     if s.len() <= cap {
@@ -1529,6 +1618,18 @@ fn cap_read(s: String, cap: usize, root: &Path) -> String {
     let mut end = cap;
     while !s.is_char_boundary(end) {
         end -= 1;
+    }
+    // A small file can be a single line larger than the minimum output budget.
+    // Reads starting mid-line already fit their first fragment (see tools::read).
+    if !s[..end].contains('\n')
+        && let Some((number, fragment)) = s[..end].split_once('\t')
+        && let Ok(n) = number.trim().parse::<usize>()
+    {
+        return format!(
+            "{}\n[output limit reached; line {n} incomplete; next offset={n} column={}]\n",
+            &s[..end],
+            fragment.chars().count() + 1
+        );
     }
     let end = s[..end].rfind('\n').map_or(0, |i| i + 1);
     let shown = &s[..end];
@@ -1547,11 +1648,11 @@ fn cap_read(s: String, cap: usize, root: &Path) -> String {
             )
         ),
         (Some(first), Some(last)) => format!(
-            "{shown}[showing lines {first}–{last}, output limit reached; use offset={} to \
-             continue]\n",
+            "{shown}[showing lines {first}–{last}, output limit reached; next offset={}]\n",
             last + 1
         ),
-        _ => cap_output(s, cap, root),
+        // Outlines, candidates and definitions have headers, not source line numbers.
+        _ => cap_symbol(s, cap, root),
     }
 }
 
@@ -1571,18 +1672,17 @@ fn cap_symbol(s: String, cap: usize, root: &Path) -> String {
         Some(path) => {
             let path = root.join(path);
             format!(
-                "full output saved to {}; use read_file with path={} and offset={} to continue",
+                "full output saved to {}; use read with path={} and offset={} to continue",
                 path.display(),
                 serde_json::json!(path),
                 shown.lines().count() + 1
             )
         }
         None => {
-            "could not save full output; request fewer definitions or use read_file on the source"
-                .into()
+            "could not save full output; request fewer definitions or use read on the source".into()
         }
     };
-    format!("{shown}[partial read_symbol result, output limit reached; {continuation}]\n")
+    format!("{shown}[partial read result, output limit reached; {continuation}]\n")
 }
 
 const SUBAGENT_NOTE: &str = "You are a subagent: the task comes from another agent, not from the \
@@ -1599,8 +1699,9 @@ what does X do): answer it; do not change files or run commands that change stat
 analyze, review, plan or propose: explore, report, and stop unless the user also requested changes. \
 Your own conclusions are not user approval. A request to \
 change something: make the change. A terse command is a request to act on its most \
-literal reading (a tool name means that tool). Read files before editing them; prefer edit_file for targeted \
-changes. Change only what the task requires: no unrelated refactoring, renaming, reformatting, \
+literal reading (a tool name means that tool). Read the relevant parts before editing a file. \
+Use edit_file with start_line and end_line for whole lines. Use replace_string for substrings. \
+Change only what the task requires: no unrelated refactoring, renaming, reformatting, \
 extra features, comments, tests or new files unless asked. Ask one short question instead \
 of guessing only if no literal reading makes sense or a broader change seems necessary.";
 
@@ -1636,6 +1737,11 @@ fn system_prompt(
          question, answer from it without tool calls; read or search only for details it does not \
          cover, instead of guessing. Stop calling tools as soon as you can answer. Before building \
          on an assumption, state it in one sentence and verify it with a tool.\n\
+         When diff is available, start a general analysis of local changes with diff(mode=\"signatures\") \
+         for a file overview and affected declarations. Verify behavior and removals in relevant \
+         hunks or source, and parameter names in schemas. For a full review, inspect patches in detail.\n\
+         Use read for files and definitions instead of shell commands when available. \
+         Prefer read(symbol=\"name\") for known definitions. Use grep with context for nearby lines.\n\
          For semantic navigation to a symbol's definition, prefer the available LSP tool \
          (goto_definition); use the position of a usage to navigate to an imported symbol. \
          External results give locations only: read the \
@@ -1680,9 +1786,9 @@ fn system_prompt(
         prompt.push_str(
             "\n\n# Repository map\n\nPartial list of declarations; files include line counts. \
              When definition source is needed, request the definition named in the task directly \
-             with read_symbol, even if absent here. For other definitions, use the listed names. \
+             with read(symbol=\"name\"), even if absent here. For other definitions, use the listed names. \
              Use grep for string literals or to locate unknown definitions. The map may be stale: \
-             if read_symbol does not find a name, fall back to grep.\n\n",
+             if read does not find a name, fall back to grep.\n\n",
         );
         prompt.push_str(map);
     }
@@ -1694,11 +1800,39 @@ mod tests {
     use super::*;
     use crate::domain::message::ToolCall;
 
+    #[test]
+    fn breakdown_groups_history_arguments_by_tool() {
+        let history = [Message::Assistant {
+            content: String::new(),
+            reasoning: String::new(),
+            tool_calls: ["read", "run", "read"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| ToolCall {
+                    id: i.to_string(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                })
+                .collect(),
+        }];
+        let parts = breakdown(&[], &history);
+        assert_eq!(
+            parts["tool_args:read"],
+            2 * (estimate_tokens("read") + estimate_tokens("{}"))
+        );
+        assert_eq!(
+            parts["tool_args:run"],
+            estimate_tokens("run") + estimate_tokens("{}")
+        );
+        assert_eq!(parts.values().sum::<usize>(), message_tokens(&history[0]));
+    }
+
     #[derive(Default)]
     struct RecordingProvider {
         requests: Mutex<Vec<ChatRequest>>,
         tool_first: bool,
         overflow: bool,
+        reject_first: bool,
         fail_after: Option<usize>,
     }
 
@@ -1716,6 +1850,13 @@ mod tests {
                     Ok(LlmEvent::TextDelta("partial summary".into())),
                     Err(anyhow!("offline")),
                 ])
+                .boxed();
+            }
+            if first && self.reject_first {
+                return futures::stream::iter([Err(anyhow!(ContextOverflow {
+                    prompt_tokens: 182666,
+                    context_window: 200000
+                }))])
                 .boxed();
             }
             if self.overflow {
@@ -1744,6 +1885,7 @@ mod tests {
                     },
                     prompt_tokens: None,
                     completion_tokens: None,
+                    reasoning_tokens: None,
                     cached_tokens: None,
                     truncated: false,
                 }),
@@ -1834,7 +1976,9 @@ mod tests {
         let help = call(serde_json::json!({"action":"help","server":"docs","tool":"read"}));
         for access in [Access::Full, Access::Plan, Access::ReadOnly] {
             run.access = access;
-            let out = call_tool(&run, &help, &sink).await.unwrap();
+            let out = call_tool(&run, &help, &sink, MAX_TOOL_OUTPUT)
+                .await
+                .unwrap();
             assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["tool"], "read");
         }
         assert!(approvals.lock().unwrap().is_empty());
@@ -1842,7 +1986,9 @@ mod tests {
             serde_json::json!({"action":"call","server":"docs","tool":"read","arguments":{"query":"topic"}}),
         );
         assert_eq!(
-            call_tool(&run, &read, &sink).await.unwrap(),
+            call_tool(&run, &read, &sink, MAX_TOOL_OUTPUT)
+                .await
+                .unwrap(),
             r#"{"query":"topic"}"#
         );
         assert_eq!(
@@ -1853,11 +1999,286 @@ mod tests {
         let write = call(
             serde_json::json!({"action":"call","server":"docs","tool":"write","arguments":{"query":"changed"}}),
         );
-        let error = call_tool(&run, &write, &sink).await.unwrap_err();
+        let error = call_tool(&run, &write, &sink, MAX_TOOL_OUTPUT)
+            .await
+            .unwrap_err();
         assert!(error.is::<PlanDeclined>());
         assert_eq!(approvals.lock().unwrap().last().unwrap().0, "docs__write");
-        assert!(repeated(&run, std::slice::from_ref(&help), &help));
-        assert!(!repeated(&run, &[help.clone(), write], &help));
+        let outputs = [(String::new(), false), (String::new(), false)];
+        assert!(repeat_error(&run, std::slice::from_ref(&help), &outputs[..1], &help).is_some());
+        assert!(repeat_error(&run, &[help.clone(), write], &outputs, &help).is_none());
+    }
+
+    #[tokio::test]
+    async fn unread_edit_returns_a_snapshot_for_a_checked_retry() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        let original = "private\nвторая\nthird\nlast\n";
+        let file = root.file("a.txt", original);
+        let mut run = test_run(Arc::new(RecordingProvider::default()), 40_000);
+        run.tools = Arc::new(ToolRegistry::new(
+            root.0.clone(),
+            Arc::new(crate::skills::Skills::default()),
+        ));
+        let edit = ToolCall {
+            id: "e".into(),
+            name: "edit_file".into(),
+            arguments: r#"{"path":"a.txt","start_line":2,"end_line":3,"new_string":"changed"}"#
+                .into(),
+        };
+        let sink: Sink = Arc::new(|_| {});
+        let (results, _) =
+            run_calls(&run, std::slice::from_ref(&edit), MIN_TOOL_OUTPUT, &sink).await;
+        let (content, failed) = results.into_iter().next().unwrap();
+        assert!(failed);
+        assert!(
+            content.ends_with("    2\tвторая\n    3\tthird\n"),
+            "{content}"
+        );
+        assert!(!content.contains("private") && !content.contains("last"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        run.history.extend([
+            Message::Assistant {
+                content: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![edit.clone()],
+            },
+            Message::Tool {
+                call_id: edit.id.clone(),
+                content,
+            },
+        ]);
+        let preview: Value =
+            serde_json::from_str(&tools::display_arguments(&root.0, &run.history, &edit)).unwrap();
+        assert_eq!(preview["old_string"], "вторая\nthird\n");
+        std::fs::write(&file, "private\nexternal\nthird\nlast\n").unwrap();
+        let err = call_tool(&run, &edit, &sink, MIN_TOOL_OUTPUT)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("changed since read"));
+        std::fs::write(&file, original).unwrap();
+        call_tool(&run, &edit, &sink, MIN_TOOL_OUTPUT)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "private\nchanged\nlast\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn bottom_up_edits_keep_call_results_and_approvals_independent() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        let mut run = test_run(Arc::new(RecordingProvider::default()), 40_000);
+        run.tools = Arc::new(ToolRegistry::new(
+            root.0.clone(),
+            Arc::new(crate::skills::Skills::default()),
+        ));
+        run.access = Access::Plan;
+        run.history.extend([
+            Message::Assistant {
+                content: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "r".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"a.txt"}"#.into(),
+                }],
+            },
+            Message::Tool {
+                call_id: "r".into(),
+                content: "    1\tone\n    2\ttwo\n    3\tthree\n".into(),
+            },
+        ]);
+        let edit = |n: usize, new: &str| ToolCall {
+            id: n.to_string(),
+            name: "edit_file".into(),
+            arguments:
+                serde_json::json!({"path":"a.txt","start_line":n,"end_line":n,"new_string":new})
+                    .to_string(),
+        };
+        let calls = [edit(1, "ONE\nextra"), edit(3, "THREE")];
+        for decline_lower in [false, true] {
+            let file = root.file("a.txt", "one\ntwo\nthree\n");
+            let approvals = Arc::new(Mutex::new(Vec::new()));
+            let seen = approvals.clone();
+            let sink: Sink = Arc::new(move |event| {
+                if let AgentEvent::Approve {
+                    arguments, reply, ..
+                } = event
+                {
+                    let args: Value = serde_json::from_str(&arguments).unwrap();
+                    let n = args["start_line"].as_u64().unwrap();
+                    seen.lock().unwrap().push(n);
+                    let answer = if decline_lower && n == 3 {
+                        Answer::No(None)
+                    } else {
+                        Answer::Yes
+                    };
+                    assert!(reply.send(answer).is_ok());
+                }
+            });
+            let (results, declined) = run_calls(&run, &calls, MAX_TOOL_OUTPUT, &sink).await;
+            assert_eq!(*approvals.lock().unwrap(), [3, 1]);
+            assert_eq!(declined, usize::from(decline_lower));
+            assert_eq!(results[0], ("edited a.txt:1-2 (+1 line)".into(), false));
+            assert_eq!(results[1].1, decline_lower);
+            if !decline_lower {
+                assert_eq!(results[1].0, "edited a.txt:3-3 (+0 lines)");
+            }
+            let last = if decline_lower { "three" } else { "THREE" };
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                format!("ONE\nextra\ntwo\n{last}\n")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_range_approval_shows_diff_and_rechecks_after_approval() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        let file = root.file("a.txt", "one\ntwo\n");
+        let mut run = test_run(Arc::new(RecordingProvider::default()), 40_000);
+        run.tools = Arc::new(ToolRegistry::new(
+            root.0.clone(),
+            Arc::new(crate::skills::Skills::default()),
+        ));
+        let read = ToolCall {
+            id: "r".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"a.txt"}"#.into(),
+        };
+        run.history.push(Message::Assistant {
+            content: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![read],
+        });
+        run.history.push(Message::Tool {
+            call_id: "r".into(),
+            content: "    1\tone\n    2\ttwo\n".into(),
+        });
+        let edit = ToolCall {
+            id: "e".into(),
+            name: "edit_file".into(),
+            arguments: r#"{"path":"a.txt","start_line":2,"end_line":2,"new_string":"changed"}"#
+                .into(),
+        };
+        let target = file.clone();
+        let sink: Sink = Arc::new(move |event| {
+            if let AgentEvent::Approve {
+                arguments, reply, ..
+            } = event
+            {
+                let preview: Value = serde_json::from_str(&arguments).unwrap();
+                assert_eq!(preview["old_string"], "two\n");
+                assert_eq!(preview["new_string"], "changed");
+                std::fs::write(&target, "one\nexternal\n").unwrap();
+                let _ = reply.send(Answer::Yes);
+            }
+        });
+        run.access = Access::Plan;
+        let err = call_tool(&run, &edit, &sink, MAX_TOOL_OUTPUT)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("changed since read"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\nexternal\n");
+        assert!(!edit.arguments.contains("old_string"));
+        root.file("a.txt", "one\ntwo\n");
+        assert!(
+            run.tools
+                .run_with_history(
+                    Access::ReadOnly,
+                    None,
+                    &edit.name,
+                    &edit.arguments,
+                    &run.history,
+                    MAX_TOOL_OUTPUT
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            run.tools
+                .run_with_history(
+                    Access::Full,
+                    Some(&["read".into()]),
+                    &edit.name,
+                    &edit.arguments,
+                    &run.history,
+                    MAX_TOOL_OUTPUT
+                )
+                .await
+                .is_err()
+        );
+        run.access = Access::Full;
+        call_tool(&run, &edit, &sink, MAX_TOOL_OUTPUT)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "one\nchanged\n");
+    }
+
+    #[tokio::test]
+    async fn repeated_outline_suggests_real_symbol_and_direct_read_across_batches() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        root.file(
+            "sidebar.rs",
+            &format!(
+                "impl Sidebar {{\n fn update_mcp() {{}}\n}}\n{}",
+                "// padding\n".repeat(410)
+            ),
+        );
+        let mut run = test_run(Arc::new(RecordingProvider::default()), 40_000);
+        run.tools = Arc::new(ToolRegistry::new(
+            root.0.clone(),
+            Arc::new(crate::skills::Skills::default()),
+        ));
+        let sink: Sink = Arc::new(|_| {});
+        let read = |id: &str, args: Value| ToolCall {
+            name: "read".into(),
+            id: id.into(),
+            arguments: args.to_string(),
+        };
+        let range = read(
+            "lines",
+            serde_json::json!({"path":"sidebar.rs","offset":1,"limit":2}),
+        );
+        let outline = read("map", serde_json::json!({"path":"sidebar.rs"}));
+        let calls = vec![range.clone(), outline.clone()];
+        let (results, _) = run_calls(&run, &calls, MAX_TOOL_OUTPUT, &sink).await;
+        assert!(results[1].0.starts_with("[outline of "));
+        run.history.push(Message::Assistant {
+            content: String::new(),
+            reasoning: String::new(),
+            tool_calls: calls.clone(),
+        });
+        for (c, (content, error)) in calls.iter().zip(results) {
+            assert!(!error);
+            run.history.push(Message::Tool {
+                call_id: c.id.clone(),
+                content,
+            });
+        }
+        let (repeats, _) = run_calls(
+            &run,
+            &[outline.clone(), outline.clone(), range],
+            MAX_TOOL_OUTPUT,
+            &sink,
+        )
+        .await;
+        assert_eq!(repeats[0], repeats[1]);
+        assert!(
+            repeats[0].1
+                && repeats[0]
+                    .0
+                    .contains(r#"read(path="sidebar.rs", symbol="Sidebar::update_mcp")"#)
+        );
+        assert!(
+            repeats[0]
+                .0
+                .contains(r#"read(path="sidebar.rs", offset=1)"#)
+        );
+        assert!(repeats[2].0.contains("this exact call"));
+        run.history.push(Message::User("next".into()));
+        assert!(repeat_error(&run, &[], &[], &outline).is_none());
     }
 
     #[tokio::test]
@@ -2053,6 +2474,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_window_reclaims_reasoning_on_server_overflow() {
+        let provider = Arc::new(RecordingProvider {
+            reject_first: true,
+            ..Default::default()
+        });
+        let mut run = test_run(provider.clone(), 200000);
+        run.model.context_window = None;
+        run.model.max_tokens = Some(18192);
+        run.history.push(Message::Assistant {
+            content: "prior answer".into(),
+            reasoning: "x".repeat(450000),
+            tool_calls: vec![],
+        });
+        run.history.push(Message::User("review".into()));
+        let sink: Sink = Arc::new(|_| {});
+        drive(&mut run, &sink).await.unwrap();
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            matches!(&requests[1].messages[2],Message::Assistant {reasoning,content,..} if reasoning.is_empty() && content == "prior answer")
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_reclaims_only_ephemeral_reasoning_and_keeps_live_history() {
+        for window in [Some(40000), None] {
+            let provider = Arc::new(RecordingProvider {
+                reject_first: window.is_none(),
+                ..Default::default()
+            });
+            let mut run = test_run(provider.clone(), 40000);
+            run.model.context_window = window;
+            run.history.push(Message::Assistant {
+                content: "inspect".into(),
+                reasoning: "x".repeat(150000),
+                tool_calls: vec![ToolCall {
+                    id: "r".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }],
+            });
+            run.history.push(Message::Tool {
+                call_id: "r".into(),
+                content: "full result".into(),
+            });
+            let sink: Sink = Arc::new(|_| {});
+            assert_eq!(
+                summarize_history(&run, None, window, &sink).await.unwrap(),
+                "summary"
+            );
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), if window.is_none() { 2 } else { 1 });
+            let sent = &requests.last().unwrap().messages;
+            assert!(matches!(&sent[2],Message::Assistant {reasoning,..} if reasoning.is_empty()));
+            assert!(
+                matches!(&run.history[1],Message::Assistant {reasoning,..} if reasoning.len()==150000)
+            );
+            assert_eq!(
+                serde_json::to_value(&sent[1..sent.len() - 1]).unwrap(),
+                serde_json::to_value(&run.history).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn compaction_sends_native_history_with_a_summary_request() {
         let provider = Arc::new(RecordingProvider::default());
         let mut run = test_run(provider.clone(), 40_000);
@@ -2193,6 +2679,7 @@ mod tests {
                         },
                         prompt_tokens: None,
                         completion_tokens: None,
+                        reasoning_tokens: None,
                         cached_tokens: None,
                         truncated: false,
                     }),
@@ -2385,6 +2872,14 @@ mod tests {
     }
 
     #[test]
+    fn small_file_with_one_long_line_resumes_at_the_first_omitted_character() {
+        let text = format!("    1\t{}\n", "🦀".repeat(1024));
+        let out = cap_read(text, MIN_TOOL_OUTPUT, Path::new("."));
+        assert!(out.starts_with(&format!("    1\t{}\n", "🦀".repeat(998))));
+        assert!(out.contains("offset=1 column=999"));
+    }
+
+    #[test]
     fn cap_read_keeps_head_without_spilling() {
         let root = std::env::temp_dir().join(format!("xarness-cap-read-{}", std::process::id()));
         let text: String = (1..=300).map(|i| format!("{i:>5}\tline {i}\n")).collect();
@@ -2394,7 +2889,7 @@ mod tests {
         let last = out.lines().rev().nth(1).unwrap();
         let n: usize = last.split('\t').next().unwrap().trim().parse().unwrap();
         assert!(out.ends_with(&format!(
-            "[showing lines 1–{n}, output limit reached; use offset={} to continue]\n",
+            "[showing lines 1–{n}, output limit reached; next offset={}]\n",
             n + 1
         )));
         assert!(out.len() <= 600 + 100);
@@ -2413,13 +2908,13 @@ mod tests {
             .run(
                 Access::Full,
                 None,
-                "read_symbol",
-                r#"{"path":"long.rs","name":"long"}"#,
+                "read",
+                r#"{"path":"long.rs","symbol":"long"}"#,
             )
             .await
             .unwrap();
         let limited = cap_symbol(original.clone(), 4000, &root.0);
-        let args = limited.split_once("use read_file with path=").unwrap().1;
+        let args = limited.split_once("use read with path=").unwrap().1;
         let (path, rest) = args.split_once(" and offset=").unwrap();
         let path: String = serde_json::from_str(path).unwrap();
         let offset: usize = rest.split_whitespace().next().unwrap().parse().unwrap();
@@ -2430,10 +2925,7 @@ mod tests {
         loop {
             let args =
                 serde_json::json!({"path":path, "offset":offset, "column":column}).to_string();
-            let out = tools
-                .run(Access::Full, None, "read_file", &args)
-                .await
-                .unwrap();
+            let out = tools.run(Access::Full, None, "read", &args).await.unwrap();
             // Force the common limiter to cut just before the continuation footer.
             let first_line_end = out.find('\n').unwrap() + 1;
             let out = cap_read(out, first_line_end, &root.0);
@@ -2452,7 +2944,7 @@ mod tests {
     }
 
     #[test]
-    fn symbol_results_keep_only_the_head_and_can_continue_without_losing_matches() {
+    fn symbol_and_diff_results_can_continue_without_losing_matches() {
         let root = crate::adapters::lsp::tests::Workspace::new();
         let mut run = test_run(Arc::new(RecordingProvider::default()), 40_000);
         run.tools = Arc::new(ToolRegistry::new(
@@ -2466,28 +2958,27 @@ mod tests {
                 "a.rs:10-99 [a]\n{numbered}\nb.rs:1-1 [b]\n    1\tfn b() {{}}\n\n[no definition `missing` under .]\n"
             ),
             (1..100).map(|n| format!("{n}-{n} fn f{n}()\n")).collect(),
-            numbered,
+            format!("[outline]\n{numbered}"),
             "я".repeat(500),
         ];
-        for original in results {
-            let (whole, error) = finish(
-                &run,
-                "read_symbol",
-                Ok(original.clone()),
-                original.len(),
-                &sink,
-            );
+        let patch = format!("a.rs +90 -0\n@@ -0,0 +1,90 @@\n{numbered}b.rs +1 -0\n+fn b() {{}}\n");
+        for (tool, original) in results
+            .into_iter()
+            .map(|s| ("read", s))
+            .chain([("diff", patch)])
+        {
+            let (whole, error) = finish(&run, tool, Ok(original.clone()), original.len(), &sink);
             assert!(!error);
             assert_eq!(whole, original);
             for cap in [0, 1, 200, original.len() - 1] {
-                let (out, error) = finish(&run, "read_symbol", Ok(original.clone()), cap, &sink);
+                let (out, error) = finish(&run, tool, Ok(original.clone()), cap, &sink);
                 assert!(!error);
-                let (prefix, note) = out.split_once("[partial read_symbol result,").unwrap();
+                let (prefix, note) = out.split_once("[partial read result,").unwrap();
                 assert!(original.starts_with(prefix));
                 assert!(prefix.len() <= cap);
                 assert!(prefix.is_empty() || prefix.ends_with('\n'));
                 assert!(note.contains("output limit reached"));
-                let args = note.split_once("use read_file with path=").unwrap().1;
+                let args = note.split_once("use read with path=").unwrap().1;
                 let (path, rest) = args.split_once(" and offset=").unwrap();
                 let path: String = serde_json::from_str(path).unwrap();
                 assert!(Path::new(&path).is_absolute());
@@ -2512,6 +3003,7 @@ mod execution_tests {
             tool_calls: Vec::new(),
             prompt_tokens: None,
             completion_tokens: None,
+            reasoning_tokens: None,
             cached_tokens: None,
             truncated,
         }

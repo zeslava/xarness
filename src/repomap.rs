@@ -2,7 +2,7 @@
 //! found by tree-sitter tag queries. Built once and kept byte-identical between requests so
 //! the server's KV cache stays valid; it is only rebuilt on `/map` and on compaction. Definitions
 //! are listed without line numbers: those go stale with every edit, names rarely do, and
-//! `read_symbol` finds code by name.
+//! `read` finds code by name.
 //!
 //! Over budget, definitions are kept by importance: files are ranked by PageRank over the
 //! graph "file references a name defined in file", and each definition scores by its file's
@@ -35,7 +35,7 @@ pub(crate) struct Def {
     pub start: usize,
     pub end: usize,
     pub name: String,
-    /// Scope-qualified name accepted by read_symbol, without signature syntax.
+    /// Scope-qualified name accepted by read, without signature syntax.
     pub qualified_name: String,
     pub text: String,
     /// Header line of the innermost enclosing impl/class/trait/module.
@@ -627,7 +627,7 @@ fn within(r: &Range<usize>, outer: &[Range<usize>]) -> bool {
     outer.iter().any(|o| o.start <= r.start && r.end <= o.end)
 }
 
-/// Compiling the tag queries is not free, and `read_symbol` needs them on every call.
+/// Compiling the tag queries is not free, and `read` needs them on every call.
 pub(crate) fn languages() -> &'static Languages {
     static LANGS: OnceLock<Languages> = OnceLock::new();
     LANGS.get_or_init(Languages::new)

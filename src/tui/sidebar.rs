@@ -1,7 +1,8 @@
 //! Visit-scoped inspection. No task handles, policy, reports or persisted history live here.
 use super::{
-    app::{Entry, ToolStatus},
+    app::{Entry, Selection, ToolStatus},
     log::{Log, Viewport},
+    ui::selected_text,
 };
 use crate::agent::{AgentEvent, Execution, ExecutionId, TerminalOutcome};
 use ratatui::layout::Rect;
@@ -14,6 +15,7 @@ pub(super) enum Screen {
     AgentList,
     AgentOutput(ExecutionId),
     Mcp,
+    Stats,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,11 @@ pub(super) struct Sidebar {
     pub mcp: Log,
     mcp_text: Option<String>,
     pub mcp_view: Viewport,
+    pub stats: Log,
+    stats_text: Option<String>,
+    pub stats_view: Viewport,
+    /// Drag selection inside the pane, in the same content coordinates as the main log's.
+    pub selection: Option<Selection>,
 }
 
 impl Sidebar {
@@ -228,7 +235,29 @@ impl Sidebar {
         if self.records.len() == 1 {
             self.open(self.records[0].execution.id);
         } else {
-            self.screen = Screen::AgentList;
+            self.set_screen(Screen::AgentList);
+        }
+    }
+    /// Changes the visible screen, dropping a drag selection tied to the old one.
+    pub fn set_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.selection = None;
+    }
+    /// The dragged selection rendered back as text; None when the screen has no log.
+    pub fn selection_text(&mut self, sel: Selection) -> Option<String> {
+        let width = self.area.width;
+        if width == 0 {
+            return None;
+        }
+        match self.screen {
+            Screen::Mcp => Some(selected_text(&mut self.mcp.prepare(width), width, sel)),
+            Screen::Stats => Some(selected_text(&mut self.stats.prepare(width), width, sel)),
+            Screen::AgentOutput(id) => Some(selected_text(
+                &mut self.get_mut(id)?.log.prepare(width),
+                width,
+                sel,
+            )),
+            _ => None,
         }
     }
     pub fn update_mcp(&mut self, text: String) {
@@ -240,17 +269,28 @@ impl Sidebar {
     }
     pub fn open_mcp(&mut self) {
         self.begin();
-        self.screen = Screen::Mcp;
+        self.set_screen(Screen::Mcp);
+    }
+    pub fn update_stats(&mut self, text: String) {
+        if self.stats_text.as_ref() != Some(&text) {
+            self.stats.clear();
+            self.stats.push(Entry::Info(text.clone()));
+            self.stats_text = Some(text);
+        }
+    }
+    pub fn open_stats(&mut self) {
+        self.begin();
+        self.set_screen(Screen::Stats);
     }
     pub fn open(&mut self, id: ExecutionId) {
         if self.get(id).is_some() {
             self.visited.insert(id);
             self.selected = Some(id);
-            self.screen = Screen::AgentOutput(id);
+            self.set_screen(Screen::AgentOutput(id));
         }
     }
     pub fn close(&mut self) {
-        self.screen = Screen::Closed;
+        self.set_screen(Screen::Closed);
         self.command_entry = false;
         self.visited.clear();
         let ids: Vec<_> = self
@@ -291,6 +331,7 @@ impl Sidebar {
                 }
             }
             Screen::Mcp => self.mcp_view.scroll(&self.mcp, delta),
+            Screen::Stats => self.stats_view.scroll(&self.stats, delta),
             _ => {}
         }
     }
@@ -318,6 +359,13 @@ impl Sidebar {
                     self.mcp_view.end();
                 } else {
                     self.mcp_view.home(&self.mcp);
+                }
+            }
+            Screen::Stats => {
+                if end {
+                    self.stats_view.end();
+                } else {
+                    self.stats_view.home(&self.stats);
                 }
             }
             _ => {}

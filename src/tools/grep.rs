@@ -24,6 +24,8 @@ struct Args {
     #[serde(default)]
     mode: Mode,
     glob: Option<String>,
+    #[serde(default)]
+    context: usize,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -51,6 +53,7 @@ impl Tool for Grep {
                     "pattern": { "type": "string", "description": "Rust regex" },
                     "path": { "type": "string", "description": "File or directory (default .)" },
                     "mode": { "type": "string", "enum": ["content", "files", "count"], "description": "Default: content. Counts are matching lines." },
+                    "context": { "type": "integer", "minimum": 0, "maximum": 50, "description": "Lines before and after each match in content mode (default 0); overlapping ranges merge" },
                     "glob": { "type": "string", "description": "Glob relative to search directory; *.rs includes nested files" }
                 },
                 "required": ["pattern"]
@@ -70,6 +73,7 @@ impl Tool for Grep {
 impl Grep {
     fn call(&self, args: Value, root: &Path) -> Result<String> {
         let a: Args = super::parse(args)?;
+        anyhow::ensure!(a.context <= 50, "context must be between 0 and 50");
         let re = Regex::new(&a.pattern)?;
         let glob = a
             .glob
@@ -153,12 +157,39 @@ impl Grep {
                 .for_path(&rel)
                 .map(|c| repomap::defs(&mut TagsContext::new(), c, &text))
                 .unwrap_or_default();
+            let mut lines = text.lines().enumerate().peekable();
+            let mut last = 0;
             for (n, line) in shown {
+                if a.context > 0 {
+                    // Defer trailing context until the next hit so it is never printed twice.
+                    while let Some(&(i, nearby)) = lines.peek() {
+                        if i + 1 >= n {
+                            break;
+                        }
+                        lines.next();
+                        if (last > 0 && i < last + a.context) || n - (i + 1) <= a.context {
+                            let _ = writeln!(
+                                out,
+                                "{rel}-{}-{}",
+                                i + 1,
+                                super::clip(nearby, MAX_LINE_CHARS)
+                            );
+                        }
+                    }
+                    lines.next();
+                    last = n;
+                }
                 let _ = write!(out, "{rel}:{n}:{}", super::clip(line, MAX_LINE_CHARS));
-                if let Some(sym) = enclosing(&defs, n) {
-                    let _ = write!(out, "  [in {sym}]");
+                if let Some(d) = enclosing(&defs, n) {
+                    let _ = write!(out, "  [in {}:{}-{}]", d.qualified_name, d.start, d.end);
                 }
                 out.push('\n');
+            }
+            for (i, line) in lines.take(a.context) {
+                if count > MAX_MATCHES && re.is_match(line) {
+                    break;
+                }
+                let _ = writeln!(out, "{rel}-{}-{}", i + 1, super::clip(line, MAX_LINE_CHARS));
             }
         }
         if count > MAX_MATCHES {
@@ -185,12 +216,11 @@ impl Grep {
     }
 }
 
-/// The innermost definition around `line`, named the way `read_symbol` accepts it.
-fn enclosing(defs: &[Def], line: usize) -> Option<String> {
-    let k = (0..defs.len())
-        .filter(|&k| defs[k].start <= line && line <= defs[k].end)
-        .min_by_key(|&k| defs[k].end - defs[k].start)?;
-    Some(defs[k].qualified_name.clone())
+/// The innermost definition around `line`, named the way `read` accepts it.
+fn enclosing(defs: &[Def], line: usize) -> Option<&Def> {
+    defs.iter()
+        .filter(|d| d.start <= line && line <= d.end)
+        .min_by_key(|d| d.end - d.start)
 }
 
 #[cfg(test)]
@@ -200,6 +230,45 @@ mod tests {
     fn file(root: &crate::adapters::lsp::tests::Workspace, path: &str, text: &str) {
         std::fs::create_dir_all(root.0.join(path).parent().unwrap()).unwrap();
         root.file(path, text);
+    }
+
+    #[test]
+    fn match_reports_innermost_qualified_definition_range() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        file(&root, "a.rs", "impl A {\n fn go() {\n  hit();\n }\n}\n");
+        let out = Grep.call(json!({"pattern":"hit"}), &root.0).unwrap();
+        assert_eq!(out, "a.rs:3:  hit();  [in A::go:2-4]\n");
+    }
+
+    #[test]
+    fn context_merges_overlaps_and_preserves_hits_and_counts() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        file(
+            &root,
+            "a.rs",
+            "fn f() {\n hit();\n nearby();\n hit();\n}\n// omit\n// before\n// hit\n",
+        );
+        let out = Grep
+            .call(json!({"pattern":"hit","context":1}), &root.0)
+            .unwrap();
+        assert_eq!(
+            out,
+            "a.rs-1-fn f() {\na.rs:2: hit();  [in f:1-5]\na.rs-3- nearby();\na.rs:4: hit();  [in f:1-5]\na.rs-5-}\na.rs-7-// before\na.rs:8:// hit\n"
+        );
+        assert_eq!(
+            Grep.call(json!({"pattern":"hit","mode":"count","context":3}), &root.0)
+                .unwrap(),
+            "a.rs:3\n"
+        );
+        file(&root, "many.txt", &"hit\n".repeat(60));
+        let out = Grep
+            .call(
+                json!({"path":"many.txt","pattern":"hit","context":2}),
+                &root.0,
+            )
+            .unwrap();
+        assert_eq!(out.lines().count(), 51);
+        assert!(out.contains("showing 50 of 60 matches"));
     }
 
     #[test]
@@ -215,10 +284,10 @@ mod tests {
         let tool = Grep;
         let content = tool.call(json!({"pattern":"hit"}), &root.0).unwrap();
         assert!(
-            content.contains("a.rs:2:    hit(); hit();  [in find]"),
+            content.contains("a.rs:2:    hit(); hit();  [in find:1-4]"),
             "{content}"
         );
-        assert!(content.contains("a.rs:3:    hit();  [in find]"));
+        assert!(content.contains("a.rs:3:    hit();  [in find:1-4]"));
         assert_eq!(
             tool.call(json!({"pattern":"hit", "mode":"files"}), &root.0)
                 .unwrap(),

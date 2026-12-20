@@ -86,6 +86,20 @@ pub fn draw(f: &mut Frame, app: &mut App, now: Instant) -> Option<u64> {
                 .areas(log_area)
         };
         sidebar_pane(f, pane, &mut app.sidebar, side, now);
+        // A drag inside the pane copies its text; the flag stays for the main log otherwise.
+        let copied = if app.copy && app.sidebar.selection.is_some() {
+            app.copy = false;
+            app.sidebar
+                .selection
+                .and_then(|sel| app.sidebar.selection_text(sel))
+                .filter(|text| !text.is_empty())
+        } else {
+            None
+        };
+        if let Some(text) = copied {
+            app.clipboard.copy(&text);
+            app.notify(FlashKind::Ok, format!("{OK_MARK} copied"));
+        }
         main
     } else {
         log_area
@@ -224,6 +238,7 @@ fn sidebar_pane(f: &mut Frame, area: Rect, sidebar: &mut Sidebar, side: bool, no
     let label = match sidebar.screen {
         Screen::AgentList => "Agents".into(),
         Screen::Mcp => "MCP".into(),
+        Screen::Stats => "Stats".into(),
         Screen::AgentOutput(id) => sidebar
             .get(id)
             .map(|r| {
@@ -337,6 +352,10 @@ fn sidebar_pane(f: &mut Frame, area: Rect, sidebar: &mut Sidebar, side: bool, no
                     );
                 }
             }
+            if let Some(sel) = sidebar.selection {
+                let top = sidebar.get(id).map_or(0, |r| r.viewport.top);
+                highlight(f.buffer_mut(), content, top, sel);
+            }
         }
         Screen::Mcp => {
             sidebar.mcp_view.update(&sidebar.mcp, content);
@@ -344,6 +363,20 @@ fn sidebar_pane(f: &mut Frame, area: Rect, sidebar: &mut Sidebar, side: bool, no
                 .mcp
                 .prepare(content.width)
                 .paint(content, sidebar.mcp_view.top, f.buffer_mut());
+            if let Some(sel) = sidebar.selection {
+                highlight(f.buffer_mut(), content, sidebar.mcp_view.top, sel);
+            }
+        }
+        Screen::Stats => {
+            sidebar.stats_view.update(&sidebar.stats, content);
+            sidebar.stats.prepare(content.width).paint(
+                content,
+                sidebar.stats_view.top,
+                f.buffer_mut(),
+            );
+            if let Some(sel) = sidebar.selection {
+                highlight(f.buffer_mut(), content, sidebar.stats_view.top, sel);
+            }
         }
         Screen::Closed => {}
     }
@@ -492,7 +525,7 @@ fn approval_lines(a: &Approval, width: usize, cap: usize, accent: Color) -> Vec<
     let preview: Vec<(Style, String)> = approval_preview(&a.name, &a.arguments)
         .iter()
         .flat_map(|l| {
-            let style = if a.name == "edit_file" {
+            let style = if matches!(a.name.as_str(), "edit_file" | "replace_string") {
                 l.chars().next().map_or(dim, diff_style)
             } else {
                 dim
@@ -551,7 +584,7 @@ fn approval_preview(name: &str, arguments: &str) -> Vec<String> {
     let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
     match name {
         "run" if str_arg("command").is_some() => lines(str_arg("command").unwrap_or_default()),
-        "edit_file" if str_arg("old_string").is_some() => line_diff(
+        "edit_file" | "replace_string" if str_arg("old_string").is_some() => line_diff(
             str_arg("old_string").unwrap_or_default(),
             str_arg("new_string").unwrap_or_default(),
         )
@@ -767,7 +800,7 @@ pub(super) fn log_text(log: &[Entry], width: u16) -> Text<'static> {
                     Style::new().dim(),
                 ));
                 lines.push(Line::from(spans));
-                if agent.is_none() && name == "edit_file" {
+                if agent.is_none() && matches!(name.as_str(), "edit_file" | "replace_string") {
                     lines.extend(edit_diff_lines(arguments));
                 }
             }
@@ -888,7 +921,31 @@ fn tool_summary(name: &str, arguments: &str) -> String {
     let str_arg = |k: &str| v.get(k).and_then(|x| x.as_str());
     let path = str_arg("path");
     match (name, path) {
-        ("read_file", Some(p)) => {
+        ("diff", _) if v["path"].is_null() && v["mode"] == "signatures" => {
+            "local changes (signatures)".into()
+        }
+        ("diff", _) if v["path"].is_null() => "local changes".into(),
+        ("diff", _) => {
+            let mut label = argument_value(&v["path"]);
+            if let Some(name) = str_arg("symbol") {
+                label = format!("{name} in {label}");
+            } else if !v["hunk"].is_null() {
+                label.push_str(&format!(" hunks {}", argument_value(&v["hunk"])));
+            }
+            if let Some(mode) = str_arg("mode") {
+                label.push_str(&format!(" ({mode})"));
+            }
+            if let Some(n) = v["context"].as_u64() {
+                label.push_str(&format!(" -U{n}"));
+            }
+            label
+        }
+        ("read", _) if v.get("symbol").is_some() => {
+            let names = argument_value(&v["symbol"]);
+            path.map_or_else(|| names.clone(), |p| format!("{names} in {p}"))
+        }
+        ("read", Some(p)) if v["outline"] == true => format!("outline {p}"),
+        ("read" | "read_file", Some(p)) => {
             let offset = v.get("offset").and_then(|x| x.as_u64());
             let limit = v.get("limit").and_then(|x| x.as_u64());
             match (offset, limit) {
@@ -922,7 +979,13 @@ fn tool_summary(name: &str, arguments: &str) -> String {
             _ => p.to_string(),
         },
         ("grep", _) => match str_arg("pattern") {
-            Some(pat) => format!("/{pat}/ in {}", path.unwrap_or(".")),
+            Some(pat) => {
+                let mut summary = format!("/{pat}/ in {}", path.unwrap_or("."));
+                if let Some(n) = v["context"].as_u64().filter(|&n| n > 0) {
+                    summary.push_str(&format!(" (-C {n})"));
+                }
+                summary
+            }
             None => fallback(),
         },
         ("list_dir", _) => path.unwrap_or(".").to_string(),
@@ -930,8 +993,10 @@ fn tool_summary(name: &str, arguments: &str) -> String {
             Some(c) => format!("{p} ({} lines)", c.lines().count()),
             None => p.to_string(),
         },
-        ("edit_file", Some(p)) => {
-            if v.get("replace_all").and_then(|x| x.as_bool()) == Some(true) {
+        ("edit_file" | "replace_string", Some(p)) => {
+            if let (Some(start), Some(end)) = (v["start_line"].as_u64(), v["end_line"].as_u64()) {
+                format!("{p}:{start}-{end}")
+            } else if v.get("replace_all").and_then(|x| x.as_bool()) == Some(true) {
                 format!("{p} (replace all)")
             } else {
                 p.to_string()
@@ -1024,6 +1089,21 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         s.chars().take(max).collect::<String>() + "…"
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    #[test]
+    fn approval_shows_substring_diff_and_replacement_scope() {
+        let args =
+            r#"{"path":"a.txt","old_string":"before","new_string":"after","replace_all":true}"#;
+        assert_eq!(tool_summary("replace_string", args), "a.txt (replace all)");
+        for name in ["edit_file", "replace_string"] {
+            assert_eq!(approval_preview(name, args), ["- before", "+ after"]);
+        }
     }
 }
 

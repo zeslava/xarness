@@ -32,6 +32,7 @@ pub enum LlmEvent {
         /// Exact prompt size as counted by the server, if it reports usage.
         prompt_tokens: Option<u32>,
         completion_tokens: Option<u32>,
+        reasoning_tokens: Option<u32>,
         /// Prompt tokens served from the server's prefix cache.
         cached_tokens: Option<u32>,
         /// Output stopped at the max_tokens limit rather than naturally.
@@ -57,7 +58,7 @@ impl std::fmt::Display for ContextOverflow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "prompt ({} tokens) exceeds context window ({} tokens)",
+            "request exceeds context window (prompt {} tokens, window {} tokens)",
             self.prompt_tokens, self.context_window
         )
     }
@@ -70,14 +71,14 @@ impl std::error::Error for ContextOverflow {}
 pub struct RemoteModel {
     pub id: String,
     pub name: Option<String>,
-    /// vLLM reports it as `max_model_len`; llama.cpp's list has no such field.
+    /// Reported as `max_model_len` or `context_length`.
     pub context_window: Option<u32>,
 }
 
 pub trait LlmProvider: Send + Sync {
     fn stream(&self, req: ChatRequest) -> BoxStream<'static, anyhow::Result<LlmEvent>>;
     /// Context size the server is actually running with, if it exposes one.
-    fn context_window(&self) -> BoxFuture<'static, Option<u32>> {
+    fn context_window(&self, _model: &str) -> BoxFuture<'static, Option<u32>> {
         async { None }.boxed()
     }
     /// The models the server offers, if its API lists them.

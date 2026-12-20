@@ -22,15 +22,15 @@ pub enum Command {
     },
 }
 
-pub const HELP: &str = "@path: complete files and directories (../, /, ~/); Tab/Enter selects, Esc dismisses. Paths with spaces: @\"my service/\".\n/clear  /compact [focus]  /resume [n]  /plan <task>  /model [provider/model]  /think [level]  /map [show]  /mcp  /lsp  /skills  /agents [list]  /stats  /<skill> [args]  /help  /quit\n\
+pub const HELP: &str = "@path: complete files and directories (../, /, ~/); Tab/Enter selects, Esc dismisses. Paths with spaces: @\"my service/\".\n/compact [focus]  /clear  /resume [n]  /plan <task>  /model [provider/model]  /think [level]  /map [show]  /mcp  /lsp  /skills  /agents [list]  /stats  /<skill> [args]  /help  /quit\n\
 Tab — complete command or cycle its arguments, Esc — interrupt or close inspection, PgUp/PgDn/wheel — scroll, Up/Down/Ctrl+P/Ctrl+N — input history, drag — select and copy (Shift+drag — native selection), Ctrl+L — redraw screen, Ctrl+C — interrupt or clear input, twice to quit\n\
 Shift+Enter/Alt+Enter/Ctrl+J — new line, Ctrl+W/Alt+Backspace — delete word, Ctrl+U/Ctrl+K — delete to line start/end, \
 Ctrl+A/Ctrl+E — line start/end, Ctrl+←→/Alt+B/Alt+F — move by word\n\
-Inspection: /agents opens runs (one run opens directly); /mcp opens MCP information. Up/Down select or scroll, Enter opens a run, Left returns to the list, Home/End reach the first/last row, PgUp/PgDn scroll the active view. Wheel scrolls the viewport under the pointer. / begins command entry; Esc closes inspection, preserving unfinished command text. Close inspection to write a message. Inspected completed results remain until close.\nApproval: ←→/Tab + Enter; an approval interrupting inspection requires a deliberate choice after it appears. Type a reason, pick no and Enter to decline with it; Esc interrupts foreground work before closing inspection; background work survives.";
+Inspection: /agents opens runs (one run opens directly); /mcp opens MCP information; /stats opens request and context metrics (also in the log). Up/Down select or scroll, Enter opens a run, Left returns to the list, Home/End reach the first/last row, PgUp/PgDn scroll the active view. Wheel scrolls the viewport under the pointer. Drag inside the pane selects and copies its text. / begins command entry; Esc closes inspection, preserving unfinished command text. Close inspection to write a message. Inspected completed results remain until close.\nApproval: ←→/Tab + Enter; an approval interrupting inspection requires a deliberate choice after it appears. Type a reason, pick no and Enter to decline with it; Esc interrupts foreground work before closing inspection; background work survives.";
 
 pub const COMMANDS: &[(&str, &str)] = &[
-    ("clear", "clear history"),
     ("compact", "replace history with a summary"),
+    ("clear", "clear history"),
     ("resume", "list or resume saved sessions"),
     ("model", "list or switch model"),
     ("think", "list or set reasoning level"),
@@ -39,7 +39,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("lsp", "language servers, capabilities and last errors"),
     ("skills", "list skills"),
     ("agents", "open agent inspection; list: show definitions"),
-    ("stats", "request and context metrics"),
+    ("stats", "request, context and reading metrics"),
     ("help", "show help"),
     ("quit", "exit"),
 ];

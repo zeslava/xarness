@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -24,7 +25,7 @@ struct Args {
 /// as JSON (`["a", "b"]`). Markdown headings instead keep their exact text.
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Names {
+pub(super) enum Names {
     One(String),
     Many(Vec<String>),
 }
@@ -49,12 +50,13 @@ impl Names {
         }
     }
 
-    fn missing<'a>(&'a self, seen: &[&str]) -> Vec<&'a str> {
+    // Prefer an exact heading over incidental code matches for its individual words.
+    fn resolved<'a>(&'a self, seen: &[&str]) -> Vec<&'a str> {
         self.exact_queries()
             .into_iter()
             .flat_map(|query| {
                 if seen.contains(&query) {
-                    return Vec::new();
+                    return vec![query];
                 }
                 let parts: Vec<_> = query
                     .split(|c: char| c == ',' || c.is_whitespace())
@@ -63,9 +65,6 @@ impl Names {
                     .collect();
                 if parts.iter().any(|part| seen.contains(part)) {
                     parts
-                        .into_iter()
-                        .filter(|part| !seen.contains(part))
-                        .collect()
                 } else {
                     vec![query]
                 }
@@ -148,11 +147,125 @@ impl ReadSymbol {
     }
 }
 
+pub(super) fn file_outline(path: &str, text: &str) -> Option<String> {
+    let config = repomap::languages().for_path(path)?;
+    let defs = repomap::defs(&mut TagsContext::new(), config, text);
+    let example = defs
+        .iter()
+        .find(|d| d.parent.is_some() && d.name != d.qualified_name)
+        .or_else(|| defs.first())?;
+    let path = json!(path);
+    let name = json!(example.qualified_name);
+    Some(format!(
+        "[outline of {path}, {} lines] For a definition use e.g. read(path={path}, symbol={name}). For lines use read(path={path}, offset=1) with optional limit.\n{}",
+        text.lines().count(),
+        outline(&defs)
+    ))
+}
+
+pub(super) fn lookup(root: &Path, path: &str, names: &Names) -> Result<String> {
+    if !names.exact_queries().iter().any(|q| !q.is_empty()) {
+        bail!("provide a non-empty symbol");
+    }
+    let file = super::resolve_path(root, path)?;
+    if file.is_dir() {
+        return search_dir(&file, root, names, path);
+    }
+    let Some(config) = repomap::languages().for_path(path) else {
+        bail!("unsupported language for {path}; use grep or read with offset");
+    };
+    let text = std::fs::read_to_string(file).with_context(|| format!("reading {path}"))?;
+    let defs = repomap::defs(&mut TagsContext::new(), config, &text);
+    let mut results = Matches::default();
+    results.add(path.to_owned(), text, defs, names.for_path(path));
+    results.render(names, path)
+}
+
+/// Keep source only for the first hit of each query. Later matches need just a
+/// location and declaration. Group unique queries by file to merge overlapping bodies.
+#[derive(Default)]
+struct Matches<'a> {
+    candidates: BTreeMap<&'a str, Vec<String>>,
+    files: Vec<MatchedFile<'a>>,
+}
+
+struct MatchedFile<'a> {
+    path: String,
+    text: String,
+    defs: Vec<Def>,
+    queries: Vec<&'a str>,
+}
+
+impl<'a> Matches<'a> {
+    fn add(&mut self, path: String, text: String, defs: Vec<Def>, mut queries: Vec<&'a str>) {
+        let mut first = Vec::new();
+        queries.sort_unstable();
+        queries.dedup();
+        for query in queries {
+            for d in defs.iter().filter(|d| matches(d, query)) {
+                let hits = self.candidates.entry(query).or_default();
+                if hits.is_empty() {
+                    first.push(query);
+                }
+                hits.push(format!("{path}:{}-{} {}", d.start, d.end, signature(d)));
+            }
+        }
+        if !first.is_empty() {
+            self.files.push(MatchedFile {
+                path,
+                text,
+                defs,
+                queries: first,
+            });
+        }
+    }
+
+    fn render(self, names: &Names, scope: &str) -> Result<String> {
+        let seen: Vec<_> = self.candidates.keys().copied().collect();
+        let mut requested = names.resolved(&seen);
+        requested.sort_unstable();
+        requested.dedup();
+        let mut parts = Vec::new();
+        for MatchedFile {
+            path,
+            text,
+            defs,
+            mut queries,
+        } in self.files
+        {
+            queries.retain(|q| requested.contains(q) && self.candidates[q].len() == 1);
+            if !queries.is_empty() {
+                parts.push(source(&text, &defs, &queries, &path)?);
+            }
+        }
+        for (query, hits) in self.candidates {
+            if requested.contains(&query) && hits.len() > 1 {
+                parts.push(format!(
+                    "[ambiguous `{query}`; specify path, qualified symbol or line range]\n{}\n",
+                    hits.join("\n")
+                ));
+            }
+        }
+        let missing = requested
+            .into_iter()
+            .filter(|q| !seen.contains(q))
+            .map(|q| format!("`{q}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if parts.is_empty() {
+            bail!("no definition {missing} under {scope}; try grep");
+        }
+        if !missing.is_empty() {
+            parts.push(format!("[no definition {missing} under {scope}]\n"));
+        }
+        Ok(parts.join("\n"))
+    }
+}
+
 fn search_dir(dir: &Path, root: &Path, names: &Names, dir_arg: &str) -> Result<String> {
     let langs = repomap::languages();
     let mut ctx = TagsContext::new();
-    let mut out = String::new();
-    let mut seen: Vec<&str> = Vec::new();
+    let mut results = Matches::default();
     let files = WalkBuilder::new(dir)
         .sort_by_file_name(|a, b| a.cmp(b))
         .build()
@@ -166,37 +279,21 @@ fn search_dir(dir: &Path, root: &Path, names: &Names, dir_arg: &str) -> Result<S
         let Ok(src) = std::fs::read_to_string(entry.path()) else {
             continue;
         };
-        let defs = repomap::defs(&mut ctx, config, &src);
         let queries = names.for_path(&path);
-        let hits: Vec<&str> = queries
-            .iter()
-            .copied()
-            .filter(|q| defs.iter().any(|d| matches(d, q)))
-            .collect();
-        if hits.is_empty() {
+        // Code tags take their names from the source. Skip parsing files that
+        // cannot contain even the last component of any requested name.
+        if !is_markdown(&path)
+            && !queries.iter().any(|q| {
+                let leaf = q.rsplit([':', '.']).next().unwrap_or(q);
+                src.contains(leaf)
+            })
+        {
             continue;
         }
-        seen.extend(&hits);
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&source(&src, &defs, &hits, &path)?);
+        let defs = repomap::defs(&mut ctx, config, &src);
+        results.add(path, src, defs, queries);
     }
-    let missing: Vec<String> = names
-        .missing(&seen)
-        .into_iter()
-        .map(|q| format!("`{q}`"))
-        .collect();
-    if out.is_empty() {
-        bail!("no definition {} under {dir_arg}", missing.join(", "));
-    }
-    if !missing.is_empty() {
-        out.push_str(&format!(
-            "\n[no definition {} under {dir_arg}]\n",
-            missing.join(", ")
-        ));
-    }
-    Ok(out)
+    results.render(names, dir_arg)
 }
 
 fn numbered(src: &str) -> String {
@@ -206,6 +303,19 @@ fn numbered(src: &str) -> String {
         .collect()
 }
 
+pub(super) fn signature(d: &Def) -> String {
+    let mut text = d.declaration();
+    // A one-line function can include its implementation in the tag's header.
+    if d.start == d.end
+        && !d.text.starts_with('#')
+        && let Some((prefix, _)) = text.split_once('{')
+        && prefix.contains(')')
+    {
+        text.truncate(prefix.trim_end().len());
+    }
+    text
+}
+
 fn outline(defs: &[Def]) -> String {
     if defs.is_empty() {
         return "(no definitions)".into();
@@ -213,7 +323,7 @@ fn outline(defs: &[Def]) -> String {
     defs.iter()
         .map(|d| {
             let indent = if d.parent.is_some() { "    " } else { "" };
-            format!("{indent}{}-{} {}\n", d.start, d.end, d.declaration())
+            format!("{indent}{}-{} {}\n", d.start, d.end, signature(d))
         })
         .collect()
 }
@@ -399,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn large_definitions_and_directory_matches_are_not_limited_to_400_lines() {
+    fn large_definitions_are_complete_and_ambiguous_queries_list_candidates() {
         let root = crate::adapters::lsp::tests::Workspace::new();
         let src = format!(
             "fn large() {{\n{}    done();\n}}\n",
@@ -416,9 +526,9 @@ mod tests {
         let directory = tool
             .call(json!({"path":".", "name":["large", "missing"]}), &root.0)
             .unwrap();
-        assert!(directory.starts_with(&file));
-        assert!(directory.contains("b.rs:1-453 [large]"));
-        assert_eq!(directory.matches("done();").count(), 2);
+        assert!(directory.contains("a.rs:1-453 fn large()"));
+        assert!(directory.contains("b.rs:1-453 fn large()"));
+        assert!(!directory.contains("done();"));
         assert!(directory.contains("[no definition `missing` under .]"));
     }
 

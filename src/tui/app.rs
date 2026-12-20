@@ -205,7 +205,7 @@ fn paste_preview(text: &str) -> String {
     )
 }
 
-fn history_log(history: &[Message], shown: &Shown) -> Vec<Entry> {
+fn history_log(root: &std::path::Path, history: &[Message], shown: &Shown) -> Vec<Entry> {
     let mut log = Vec::new();
     for (i, m) in history.iter().enumerate() {
         match m {
@@ -220,7 +220,7 @@ fn history_log(history: &[Message], shown: &Shown) -> Vec<Entry> {
                 }
                 log.extend(tool_calls.iter().map(|c| Entry::Tool {
                     name: c.name.clone(),
-                    arguments: c.arguments.clone(),
+                    arguments: crate::tools::display_arguments(root, &history[..i], c),
                     agent: None,
                     status: ToolStatus::Done,
                 }));
@@ -567,7 +567,7 @@ impl App {
             Ok((session, history, shown)) => {
                 self.stop_background();
                 self.notices.clear();
-                self.log = history_log(&history, &shown).into();
+                self.log = history_log(self.tools.root(), &history, &shown).into();
                 self.log.push(Entry::Info("session resumed".into()));
                 self.history = history;
                 self.shown = shown;
@@ -638,7 +638,10 @@ impl App {
             }
             Event::Mouse(m) => self.on_mouse(m),
             // Content coordinates depend on the wrap width.
-            Event::Resize(..) => self.selection = None,
+            Event::Resize(..) => {
+                self.selection = None;
+                self.sidebar.selection = None;
+            }
             _ => {}
         }
     }
@@ -650,9 +653,21 @@ impl App {
         }
         if self.sidebar.is_open() {
             if self.sidebar.area.contains(point) {
+                let text = matches!(
+                    self.sidebar.screen,
+                    Screen::Mcp | Screen::AgentOutput(_) | Screen::Stats
+                );
                 match m.kind {
                     MouseEventKind::ScrollUp => self.sidebar.scroll(-(WHEEL_LINES as isize)),
                     MouseEventKind::ScrollDown => self.sidebar.scroll(WHEEL_LINES as isize),
+                    MouseEventKind::Down(MouseButton::Left) if text => {
+                        let at = self.sidebar_pos(m.column, m.row);
+                        self.sidebar.selection = Some(Selection {
+                            anchor: at,
+                            head: at,
+                            dragged: false,
+                        });
+                    }
                     MouseEventKind::Down(MouseButton::Left) => {
                         if let Some((_, id)) = self
                             .sidebar
@@ -663,6 +678,26 @@ impl App {
                             self.sidebar.open(*id);
                         }
                     }
+                    MouseEventKind::Drag(MouseButton::Left)
+                        if text && self.sidebar.selection.is_some() =>
+                    {
+                        // Past the edges the pane scrolls, like the main log.
+                        if m.row < self.sidebar.area.y {
+                            self.sidebar.scroll(-1);
+                        } else if m.row >= self.sidebar.area.bottom() {
+                            self.sidebar.scroll(1);
+                        }
+                        let head = self.sidebar_pos(m.column, m.row);
+                        if let Some(s) = &mut self.sidebar.selection {
+                            s.head = head;
+                            s.dragged = true;
+                        }
+                    }
+                    MouseEventKind::Up(MouseButton::Left) if text => match self.sidebar.selection {
+                        Some(s) if s.dragged => self.copy = true,
+                        // A plain click clears the selection.
+                        _ => self.sidebar.selection = None,
+                    },
                     _ => {}
                 }
                 return;
@@ -670,7 +705,7 @@ impl App {
             if m.kind == MouseEventKind::Down(MouseButton::Left)
                 && self.sidebar.back.contains(point)
             {
-                self.sidebar.screen = Screen::AgentList;
+                self.sidebar.set_screen(Screen::AgentList);
                 return;
             }
         }
@@ -686,6 +721,7 @@ impl App {
             MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_add(WHEEL_LINES),
             MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(WHEEL_LINES),
             MouseEventKind::Down(MouseButton::Left) => {
+                self.sidebar.selection = None;
                 self.selection = area.contains(Position::new(m.column, m.row)).then(|| {
                     let at = self.log_pos(m.column, m.row);
                     Selection {
@@ -724,6 +760,20 @@ impl App {
         let col = col.clamp(area.x, area.right().saturating_sub(1)) - area.x;
         let max_scroll = self.log_total.saturating_sub(area.height as usize);
         let offset = max_scroll.saturating_sub(self.scroll);
+        (offset + row as usize, col)
+    }
+
+    /// Screen cell to sidebar content coordinates, clamped into the pane, mirroring log_pos.
+    fn sidebar_pos(&self, col: u16, row: u16) -> (usize, u16) {
+        let area = self.sidebar.area;
+        let row = row.clamp(area.y, area.bottom().saturating_sub(1)) - area.y;
+        let col = col.clamp(area.x, area.right().saturating_sub(1)) - area.x;
+        let offset = match self.sidebar.screen {
+            Screen::Mcp => self.sidebar.mcp_view.top,
+            Screen::Stats => self.sidebar.stats_view.top,
+            Screen::AgentOutput(id) => self.sidebar.get(id).map_or(0, |r| r.viewport.top),
+            _ => 0,
+        };
         (offset + row as usize, col)
     }
 
@@ -914,7 +964,7 @@ impl App {
                     KeyCode::Home => self.sidebar.edge(false),
                     KeyCode::End => self.sidebar.edge(true),
                     KeyCode::Left if matches!(self.sidebar.screen, Screen::AgentOutput(_)) => {
-                        self.sidebar.screen = Screen::AgentList
+                        self.sidebar.set_screen(Screen::AgentList)
                     }
                     KeyCode::Enter if self.sidebar.screen == Screen::AgentList => {
                         if let Some(id) = self.sidebar.selected {
@@ -1259,6 +1309,27 @@ impl App {
         self.tools.running_jobs()
     }
 
+    /// Regenerates the stats pane text while the Stats screen is on display, so it tracks
+    /// running metrics instead of the last `/stats` command.
+    fn refresh_stats(&mut self) {
+        if self.sidebar.screen != Screen::Stats {
+            return;
+        }
+        let mut msg = metrics::summary(&self.metrics);
+        if let Some(u) = &self.usage {
+            let mut ctx = format!("context: {}", metrics::k(u.used as usize));
+            if let Some(w) = u.window.filter(|&w| w > 0) {
+                let pct = u.used as u64 * 100 / w as u64;
+                ctx += &format!(" / {} ({pct}%)", metrics::k(w as usize));
+            }
+            if let Some(c) = u.cached {
+                ctx += &format!(", cached {}", metrics::k(c as usize));
+            }
+            msg = format!("{ctx}\n{msg}");
+        }
+        self.sidebar.update_stats(msg);
+    }
+
     pub fn on_background(&mut self, ev: BackgroundEvent) {
         match ev {
             BackgroundEvent::Started { execution }
@@ -1402,6 +1473,7 @@ impl App {
             stats.model = format!("{} (agent {a})", stats.model);
         }
         self.metrics.push(stats);
+        self.refresh_stats();
     }
 
     /// Queues an approval, unless the tool was answered with "always".
@@ -1730,6 +1802,7 @@ impl App {
                 self.token_scale = 1.0;
                 self.context_blocked = false;
                 self.usage = None;
+                self.sidebar.reset();
                 self.log.clear();
             }
             Command::Resume(None) => {
@@ -1748,6 +1821,9 @@ impl App {
                     }
                     msg = format!("{ctx}\n{msg}");
                 }
+                self.sidebar.update_stats(msg.clone());
+                self.sidebar.open_stats();
+                self.selection = None;
                 self.log.push(Entry::Info(msg));
             }
             Command::Resume(Some(arg)) => {
@@ -1885,7 +1961,8 @@ impl App {
                     used,
                     window,
                     cached,
-                })
+                });
+                self.refresh_stats();
             }
             AgentEvent::RequestStarted(stats) => self.record_request("request_started", *stats),
             AgentEvent::Diagnostic(meta) => self.record_diagnostic(meta),

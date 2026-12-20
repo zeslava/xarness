@@ -127,7 +127,7 @@ Set `XARNESS_API_KEY` in your environment before starting the application. You c
 
 Model identifiers can contain `/`: for example, `remote/org/model` refers to provider `remote` and model `org/model`. Switch models with `/model remote/my-model`; `/model` lists available models.
 
-If `context_window` is not set, xarness tries to fetch `n_ctx` from the llama.cpp server's `/props` endpoint before each turn. If that fails, history is sent intact and overflow is detected from the server response. For other servers, set the context size explicitly.
+When `context_window` is unset, xarness requests `n_ctx` for the selected model from `/props`. If unavailable, it looks up `max_model_len` or `context_length` for that model in `/models`. If the window remains unknown, xarness sends the full history and recognizes overflow responses from llama.cpp and Basalt.
 
 ### Reasoning levels
 
@@ -298,15 +298,15 @@ With an enabled LSP configuration, the model receives two read-only tools:
 - `find_usages`: semantic references, excluding the declaration.
 - `goto_definition`: semantic definition locations.
 
-Both take a file `path` and exactly one addressing form: `name` (one exact definition name, optionally qualified, such as `Type::method` or `Type.method`), or `line` and `column` (one-based Unicode character coordinates). Name lookup reuses `read_symbol` definitions and returns candidates for ambiguous names. For languages without tree-sitter support, use positions. Results are sorted and deduplicated, with at most 50 locations, an explicit truncation notice, enclosing definitions where available, and one line of context. Results outside the working root show locations without reading their contents; their columns are marked with the server's encoding.
+Both take a file `path` and exactly one addressing form: `name` (one exact definition name, optionally qualified, such as `Type::method` or `Type.method`), or `line` and `column` (one-based Unicode character coordinates). Name lookup reuses `read` definitions and returns candidates for ambiguous names. For languages without tree-sitter support, use positions. Results are sorted and deduplicated, with at most 50 locations, an explicit truncation notice, enclosing definitions where available, and one line of context. Results outside the working root show locations without reading their contents; their columns are marked with the server's encoding.
 
-`read_symbol` supports `.svelte`: functions, classes, and types inside JS/TS `<script>` blocks (including module scripts), plus named `{#snippet}` blocks. Results use the original component source lines. These definitions also appear in the repository map and support LSP name addressing; comments, ordinary markup, and CSS are not parsed as script code.
+`read` supports `.svelte`: functions, classes, and types inside JS/TS `<script>` blocks (including module scripts), plus named `{#snippet}` blocks. Results use the original component source lines. These definitions also appear in the repository map and support LSP name addressing; comments, ordinary markup, and CSS are not parsed as script code.
 
 Servers start lazily on the first query, with one shared connection per server and tool working root. A subagent using the same root shares the connection; a different directory uses a separate workspace. Subagent tool allowlists still apply: include `find_usages` and/or `goto_definition` to allow navigation. Input paths outside the root require approval.
 
 Open documents are compared with disk before navigation and synchronized with increasing versions; registered file watchers also deliver create, change, delete, and rename events from tools, shell commands, and external editors. Initialization times out after 30 seconds; navigation has a separate shared 30-second deadline for readiness, the request, and retries when the workspace snapshot changes. For rust-analyzer, the client requests `experimental/serverStatus` and waits for `quiescent: true`; other servers use active progress operations, with no universal indexing-complete guarantee. If loading starts during a request, its result is requested again after loading finishes. Cancelling a tool cancels its request and preserves the server; a later call reconnects after a crash. Connection errors, workspace loading errors, unsupported capabilities, timeouts, and successful empty results are distinct, with no automatic text-search fallback. Progress and degraded server health are shown in results and `/lsp`.
 
-`/lsp` shows connection status, capabilities, progress, the last error, and bounded stderr logs. Server requests to apply edits are rejected. Diagnostics, hover, refactoring, and call hierarchy are outside this version. MCP, the repository map, `grep`, and `read_symbol` remain independent; connecting or losing a server does not change tool schemas or rebuild the map.
+`/lsp` shows connection status, capabilities, progress, the last error, and bounded stderr logs. Server requests to apply edits are rejected. Diagnostics, hover, refactoring, and call hierarchy are outside this version. MCP, the repository map, `grep`, and `read` remain independent; connecting or losing a server does not change tool schemas or rebuild the map.
 
 Tests use a controlled Python 3 stdio server. To additionally run the real rust-analyzer/gopls checks with both servers and toolchains installed:
 
@@ -360,10 +360,14 @@ Example `.xarness/agents/reviewer.md`:
 ---
 name: reviewer
 description: Reviews code for bugs without editing files
-tools: [read_file, grep, list_dir, read_symbol]
+tools: [read, grep, list_dir]
 ---
 Examine the specified code and return a list of issues with explanations and file paths.
 ```
+
+Existing `tools` lists that specify `read_file` or `read_symbol` still grant only the listed tools. Specify `read` to grant both capabilities through one interface.
+
+Edit permissions in `tools` are independent. `edit_file` grants whole-line edits by number. Add `replace_string` if a subagent also needs substring replacements.
 
 The main agent invokes a helper through the `agent` tool. The subagent gets its own context and returns a final report. Add an `agents` object at the top level of the configuration to select the helper's model:
 
@@ -403,6 +407,12 @@ Every execution whose output you open remains readable after completion, with it
 | `/stats` | Show statistics. |
 | `/help`, `/quit` | Show help / quit. |
 
+`/stats` breaks down read and search calls and output sizes by model. The median covers only turns with such calls. After an outline, it counts the first read with the same path in a later response within that turn. Pathless reads do not count as follow-ups. Calls and errors are shown separately for `edit_file` and `replace_string`, with a separate count for `replace_all`. These counters cover activity since session start or `/resume`. The `tool_args` breakdown estimates each tool's contribution to the last prompt, including restored history.
+
+When the server reports `usage.completion_tokens_details.reasoning_tokens`, the log records the count per request. In `/stats`, `completion` includes reasoning tokens. The `reasoning` subtotal shows how many requests supplied the count.
+
+The `shell read` and `shell search` estimates count the full output of each matching `run` once. Searches (`grep`, `rg`, `git grep`, `find` and others) take precedence over reads (`sed`, `cat`, `head`, `tail`). Only standalone commands and pipeline heads count. Filters such as `cargo test | grep failed` are excluded.
+
 `Enter` sends a message; `Shift+Enter` / `Alt+Enter` / `Ctrl+J` insert a new line; `Tab` completes commands and arguments. `Esc` closes inspection even during slash-command entry; outside inspection it interrupts the current turn subject to editor completion handling. Background tasks continue after an interruption. `PgUp` / `PgDn` scroll the active view and the wheel scrolls the viewport under the pointer; outside inspection, `↑` / `↓` browse input history. `Ctrl+L` fully redraws the screen to clear display artifacts. An approval temporarily owns input and suspends inspection navigation. When it arrives during inspection, explicitly choose an answer with arrow keys or `Tab` after it appears, then press `Enter`; an accidental `Enter` cannot approve the tool. A rejection reason is edited separately from the pending command, which is restored after the answer. During approval, `Esc` interrupts foreground work before it can close inspection; background agents survive.
 
 Sessions are saved automatically in `./.xarness/sessions/`. Saving and loading run in the background in order; normal exit waits for pending writes to finish. Save failures are shown in the interface. To continue the latest session in the same project:
@@ -418,8 +428,43 @@ History is sent intact: xarness never drops older turns or tool results to make 
 
 If the next request cannot fit, xarness first releases reasoning from completed turns and earlier steps of the current turn, keeping the latest assistant reasoning in the current turn and all messages, tool arguments, and results. The cleanup updates session memory so discarded reasoning cannot reappear in later turns. The interface shows the estimated tokens released; part of the cache prefix is rebuilt. If the request still does not fit, the turn stops. This cleanup does not summarize history or replace `/compact`.
 
+If a `/compact` request is estimated to exceed the window, xarness removes all reasoning from the copy used for summarization. If the server reports overflow while the request still contains reasoning, xarness retries once without it. Failed compaction leaves the original history intact.
+
 `/compact` reads the entire history, in chunks if necessary, and appends a JSONL `checkpoint` without deleting earlier records. `/resume` loads the latest checkpoint and subsequent messages. After manual compaction, send a message to continue the task. Failed or cancelled compaction leaves history unchanged.
 
 Diagnostic `meta` records contain timestamps, version, model, request IDs, window size and its source, output reserve, estimated and actual token counts, timing, and request outcomes. Output limits, errors, and cancellations are recorded separately. Metadata never enters model history; reasoning and live subagent transcripts are not persisted.
 
-Individual tool results still have output limits. Full command output is saved in `./.xarness/tmp/`, and shortened file reads include a continuation offset. Temporary files are cleared at startup and on `/clear`. The session and temporary directories each get their own `.gitignore`.
+At startup, xarness checks whether the working directory is inside a Git worktree. The `diff` tool is unavailable outside a worktree or when Git is missing. Restart xarness after `git init` to enable it.
+
+The `diff` tool shows changes under the working directory against `HEAD`. It combines staged and unstaged edits and shows renames as deletions and additions.
+
+- `diff()` lists files, added and deleted line counts, and changed definitions for supported languages. The overview checks definitions in up to 32 files with at most 5000 changed lines each. Untracked files are marked with `?`. Use `read` for their contents.
+- `diff(path="src/agent.rs")` shows a patch with one context line. Large patches default to a numbered hunk index. Use `mode="patch"` to request the contents directly. When output exceeds the budget, the tool saves the complete result and provides a path and offset to continue with `read`.
+- `diff(path=["src/tools/read.rs","src/tools/symbol.rs"], context=0)` shows changes in both files without neighboring lines. Any explicit `context` from 0 to 50 requests a patch. Duplicate paths count once. When the patches exceed the shared budget, `diff` keeps file order, shows small patches in full and indexes the remaining files. Each index gives the total hunk count. Only some headers may fit. To fetch a hunk, use its file path, number and the same `context`.
+- `diff(mode="signatures")` lists files and affected declarations under the same limits as the overview. The markers `-`, `+` and `~` indicate previous, new and unchanged signatures respectively. Use the optional `path` to select one or more files.
+- `diff(path="src/agent.rs", symbol="drive")` selects hunks containing changes within the definition on either side of a single file's patch. A hunk may include neighboring edits.
+- `diff(path="src/agent.rs", hunk=[2,3,5])` selects hunks in patch order from one file. A single number also works. Hunk numbers start at one and depend on the edits and context size. Keep the default context when selecting from the index. Use `read` before range edits with `edit_file`.
+
+The `/stats` breakdown counts each call once. Hunk and symbol selections appear as `diff hunk` and `diff symbol`, signatures as `diff signatures`, path arrays as `diff batch`, and explicit single-file patches as `diff patch`. Other calls appear as `diff file` or `diff overview`. The `shell diff` estimate tracks `git diff` via `run` separately.
+
+The `read` outline header shows the total line count, including lines after the last definition.
+
+In content mode, `grep` accepts `context` (0 to 50, default 0) for lines before and after each match. Overlapping ranges merge. Matches use `path:number:` and context lines use `path-number-`. When available, matches include the innermost definition and its line range, for example `[in App::update:42-58]`.
+
+Use `edit_file` for whole lines. Pass 1-based inclusive `start_line` and `end_line` without copying the original text. This example replaces three lines with one.
+
+```json
+{"path":"src/main.rs","start_line":42,"end_line":44,"new_string":"    start().await?"}
+```
+
+All selected lines must have appeared in full in numbered `read` output, including reads by `symbol`. Outlines and output from `run`, `grep` or `diff` are insufficient. For an unread range, `edit_file` leaves the file unchanged and shows the requested lines if file reads are allowed. Review those lines and retry without a separate `read`. If the output was cut, read the remaining lines from the indicated `offset`. If the current lines differ from the ones read, the edit is rejected. Read the range again before retrying. Within one response, xarness applies consecutive edits to disjoint ranges of the same file from bottom to top using the original line numbers. Overlapping ranges keep their original call order. Each edit retains its own permission check. Include indentation in `new_string` or pass an empty string to delete the range. The terminal reconstructs the original lines from history for the diff without adding them to the model's arguments.
+
+Use `replace_string` for a substring. The nonempty `old_string` must match once unless you set `replace_all` to `true`. An empty `new_string` deletes the match.
+
+```json
+{"path":"src/main.rs","old_string":"start()","new_string":"start_server()"}
+```
+
+Both tools report the path, line range or replacement count, and net change in file length in lines. If the search fails, `replace_string` shows the closest match when available.
+
+Individual tool results still have output limits. Full command output and truncated outlines and symbol results are saved in `./.xarness/tmp/`, and shortened file reads include a continuation offset. Temporary files are cleared at startup and on `/clear`. The session and temporary directories each get their own `.gitignore`.

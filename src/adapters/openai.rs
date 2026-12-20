@@ -48,17 +48,33 @@ impl LlmProvider for OpenAiProvider {
         rx.boxed()
     }
 
-    /// llama.cpp serves the runtime `n_ctx` at `/props` on the server root, outside `/v1`.
-    fn context_window(&self) -> BoxFuture<'static, Option<u32>> {
+    fn context_window(&self, model: &str) -> BoxFuture<'static, Option<u32>> {
         let root = self.base_url.trim_end_matches("/v1");
-        let http = self
-            .client
-            .get(format!("{root}/props"))
-            .timeout(Duration::from_secs(2));
+        let Ok(mut url) = reqwest::Url::parse(&format!("{root}/props")) else {
+            return async { None }.boxed();
+        };
+        url.query_pairs_mut().append_pair("model", model);
+        let mut http = self.client.get(url).timeout(Duration::from_secs(2));
+        if let Some(key) = &self.api_key {
+            http = http.bearer_auth(key);
+        }
+        let models = self.list_models();
+        let model = model.to_owned();
         async move {
-            let v: Value = http.send().await.ok()?.json().await.ok()?;
-            let n = v.pointer("/default_generation_settings/n_ctx")?.as_u64()?;
-            Some(n as u32)
+            if let Ok(resp) = http.send().await
+                && resp.status().is_success()
+                && let Ok(v) = resp.json::<Value>().await
+                && let Some(n) = v
+                    .pointer("/default_generation_settings/n_ctx")
+                    .and_then(window_size)
+            {
+                return Some(n);
+            }
+            models
+                .await
+                .into_iter()
+                .find(|m| m.id == model)?
+                .context_window
         }
         .boxed()
     }
@@ -102,6 +118,10 @@ impl LlmProvider for OpenAiProvider {
     }
 }
 
+fn window_size(v: &Value) -> Option<u32> {
+    u32::try_from(v.as_u64()?).ok().filter(|&n| n > 0)
+}
+
 /// `data[]` of a `/v1/models` response; entries without a usable `id` are dropped.
 fn parse_models(v: &Value) -> Vec<RemoteModel> {
     let Some(data) = v.get("data").and_then(Value::as_array) else {
@@ -120,8 +140,8 @@ fn parse_models(v: &Value) -> Vec<RemoteModel> {
                 // instead of panicking in debug builds.
                 context_window: m
                     .get("max_model_len")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok()),
+                    .and_then(window_size)
+                    .or_else(|| m.get("context_length").and_then(window_size)),
             })
         })
         .collect()
@@ -230,23 +250,7 @@ async fn stream_once(
             if let Some(err) = v.get("error") {
                 bail!("provider error: {err}");
             }
-            if let Some(n) = v.pointer("/usage/prompt_tokens").and_then(Value::as_u64) {
-                acc.prompt_tokens = Some(n as u32);
-            }
-            if let Some(n) = v
-                .pointer("/usage/completion_tokens")
-                .and_then(Value::as_u64)
-            {
-                acc.completion_tokens = Some(n as u32);
-            }
-            // llama.cpp reports cache hits in `timings.cache_n`, others in the OpenAI field.
-            if let Some(n) = v
-                .pointer("/usage/prompt_tokens_details/cached_tokens")
-                .or_else(|| v.pointer("/timings/cache_n"))
-                .and_then(Value::as_u64)
-            {
-                acc.cached_tokens = Some(n as u32);
-            }
+            acc.record_usage(&v);
             if v.pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)
                 == Some("length")
@@ -314,12 +318,14 @@ async fn finish(mut acc: DeltaAccumulator, tx: &mut mpsc::Sender<Result<LlmEvent
     }
     let prompt_tokens = acc.prompt_tokens;
     let completion_tokens = acc.completion_tokens;
+    let reasoning_tokens = acc.reasoning_tokens;
     let cached_tokens = acc.cached_tokens;
     let truncated = acc.truncated;
     tx.send(Ok(LlmEvent::Done {
         tool_calls: acc.finish(),
         prompt_tokens,
         completion_tokens,
+        reasoning_tokens,
         cached_tokens,
         truncated,
     }))
@@ -360,17 +366,32 @@ fn request_body(req: &ChatRequest) -> Value {
     body
 }
 
-/// llama.cpp reports `exceed_context_size_error` with exact counts; other servers just get a plain error.
 fn context_overflow(body: &str) -> Option<ContextOverflow> {
     let v: Value = serde_json::from_str(body).ok()?;
     let err = v.get("error")?;
-    if err.get("type")?.as_str()? != "exceed_context_size_error" {
-        return None;
+    match err.get("type")?.as_str()? {
+        "exceed_context_size_error" => Some(ContextOverflow {
+            prompt_tokens: u32::try_from(err.get("n_prompt_tokens")?.as_u64()?).ok()?,
+            context_window: window_size(err.get("n_ctx")?)?,
+        }),
+        "invalid_request_error" => {
+            // Basalt reports both counts in prose. Do not retry unrelated 400s.
+            static OVERFLOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(concat!(
+                    r"^request exceeds the context window: prompt \(([0-9]+) tokens\) ",
+                    r"(?:\+ max tokens \([0-9]+\) exceeds the context|leaves no room to answer in the context) ",
+                    r"\(([0-9]+)\)(?:;|$)"
+                )).unwrap()
+            });
+            let counts = OVERFLOW.captures(err.get("message")?.as_str()?)?;
+            let context_window = counts[2].parse().ok()?;
+            (context_window > 0).then_some(ContextOverflow {
+                prompt_tokens: counts[1].parse().ok()?,
+                context_window,
+            })
+        }
+        _ => None,
     }
-    Some(ContextOverflow {
-        prompt_tokens: err.get("n_prompt_tokens")?.as_u64()? as u32,
-        context_window: err.get("n_ctx")?.as_u64()? as u32,
-    })
 }
 
 fn message_json(m: &Message) -> Value {
@@ -415,6 +436,7 @@ struct DeltaAccumulator {
     calls: BTreeMap<u64, ToolCall>,
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
+    reasoning_tokens: Option<u32>,
     cached_tokens: Option<u32>,
     truncated: bool,
     in_think: bool,
@@ -426,6 +448,33 @@ struct DeltaAccumulator {
 }
 
 impl DeltaAccumulator {
+    fn record_usage(&mut self, v: &Value) {
+        if let Some(n) = v.pointer("/usage/prompt_tokens").and_then(Value::as_u64) {
+            self.prompt_tokens = Some(n as u32);
+        }
+        if let Some(n) = v
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.completion_tokens = Some(n as u32);
+        }
+        if let Some(n) = v
+            .pointer("/usage/completion_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            self.reasoning_tokens = Some(n);
+        }
+        // llama.cpp reports cache hits in `timings.cache_n`, others in the OpenAI field.
+        if let Some(n) = v
+            .pointer("/usage/prompt_tokens_details/cached_tokens")
+            .or_else(|| v.pointer("/timings/cache_n"))
+            .and_then(Value::as_u64)
+        {
+            self.cached_tokens = Some(n as u32);
+        }
+    }
+
     fn push(&mut self, chunk: &Value) -> Vec<LlmEvent> {
         let Some(delta) = chunk.pointer("/choices/0/delta") else {
             return Vec::new();
@@ -535,16 +584,120 @@ impl DeltaAccumulator {
                 if c.id.is_empty() {
                     c.id = format!("call_{i}");
                 }
+                decode_argument_unicode(&mut c.arguments);
                 c
             })
             .collect()
     }
 }
 
+/// Decode JSON string escapes only after all deltas arrive. Re-serializing the
+/// entire object could reorder parameters in the cached prompt or round numbers.
+fn decode_argument_unicode(args: &mut String) {
+    if !args.contains(r"\u") || serde_json::from_str::<serde::de::IgnoredAny>(args).is_err() {
+        return;
+    }
+    static STRINGS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#""(?:[^"\\]|\\.)*""#).unwrap());
+    let mut out = String::with_capacity(args.len());
+    let mut start = 0;
+    for m in STRINGS.find_iter(args) {
+        if m.as_str().contains(r"\u")
+            && let Ok(s) = serde_json::from_str::<String>(m.as_str())
+        {
+            out.push_str(&args[start..m.start()]);
+            out.push_str(&serde_json::to_string(&s).unwrap());
+            start = m.end();
+        }
+    }
+    out.push_str(&args[start..]);
+    *args = out;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::ThinkConfig;
+
+    #[test]
+    fn streamed_arguments_decode_unicode_without_changing_the_call() {
+        let mut acc = DeltaAccumulator::default();
+        let parts = [
+            r#"{"path":"\u0444.rs","new_string":"\u041f\u0440\u04"#,
+            r#"38\u0432\u0435\u0442 \ud83e"#,
+            r#"\udd80\n\"\\u0430\"","start_line":1,"end_line":2}"#,
+        ];
+        for part in parts {
+            acc.push(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":part}}]}}]}));
+        }
+        let calls = acc.finish();
+        assert_eq!(
+            calls[0].arguments,
+            r#"{"path":"ф.rs","new_string":"Привет 🦀\n\"\\u0430\"","start_line":1,"end_line":2}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].arguments).unwrap(),
+            serde_json::from_str::<Value>(&parts.concat()).unwrap()
+        );
+    }
+
+    #[test]
+    fn argument_unicode_keeps_nested_order_numeric_literals_and_invalid_input() {
+        let mut args = r#"{"z":1.00e+42, "a":[{"y":"\u4e2d","x":9007199254740993}]}"#.to_owned();
+        decode_argument_unicode(&mut args);
+        assert_eq!(
+            args,
+            r#"{"z":1.00e+42, "a":[{"y":"中","x":9007199254740993}]}"#
+        );
+        for raw in [
+            r#"{"a":"\u4e2d","b":"#,
+            r#"{"a":"\\u1234"}"#,
+            r#"{"a":"\uD800"}"#,
+        ] {
+            let mut args = raw.to_owned();
+            decode_argument_unicode(&mut args);
+            assert_eq!(args, raw);
+        }
+    }
+
+    #[test]
+    fn basalt_overflow_requires_exact_counts() {
+        for cause in [
+            "+ max tokens (18192) exceeds the context",
+            "leaves no room to answer in the context",
+        ] {
+            let body = json!({"error":{"type":"invalid_request_error", "message":format!(
+                "request exceeds the context window: prompt (182666 tokens) {cause} (200000); requests are never truncated"
+            )}});
+            let overflow = context_overflow(&body.to_string()).unwrap();
+            assert_eq!(
+                (overflow.prompt_tokens, overflow.context_window),
+                (182666, 200000)
+            );
+        }
+        assert!(
+            context_overflow(
+                r#"{"error":{"type":"invalid_request_error","message":"invalid tool arguments"}}"#
+            )
+            .is_none()
+        );
+        let models = parse_models(&json!({"data":[{"id":"Qwen4","context_length":200000}]}));
+        assert_eq!(models[0].context_window, Some(200000));
+    }
+
+    #[tokio::test]
+    async fn reasoning_is_a_subset_of_completion_and_can_be_missing() {
+        for n in [None, Some(0), Some(2048)] {
+            let mut acc = DeltaAccumulator::default();
+            acc.record_usage(&json!({"usage":{"completion_tokens":2118, "completion_tokens_details":{"reasoning_tokens":n}}}));
+            acc.record_usage(&json!({"choices":[]}));
+            let (mut tx, mut rx) = mpsc::channel(2);
+            finish(acc, &mut tx).await.unwrap();
+            assert!(matches!(rx.next().await, Some(Ok(LlmEvent::Done {
+                completion_tokens: Some(2118), reasoning_tokens, ..
+            })) if reasoning_tokens == n));
+        }
+    }
 
     #[test]
     fn model_list_parsing_maps_server_fields() {

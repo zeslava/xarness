@@ -142,6 +142,51 @@ mod tests {
         (base, auth_seen)
     }
 
+    #[tokio::test]
+    async fn context_discovery_authenticates_and_selects_the_requested_model() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            let mut buf = [0; 1024];
+            while !request.contains("\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                request.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
+            assert!(request.starts_with("GET /props?model=org%2FQwen4 "));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer secret-key")
+            );
+            let body = r#"{"default_generation_settings":{"n_ctx":200000}}"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let provider = openai::OpenAiProvider::new(&base, Some("secret-key".into()));
+        assert_eq!(provider.context_window("org/Qwen4").await, Some(200000));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_props_falls_back_to_matching_model_only() {
+        for (id, expected) in [("server-model", Some(128000)), ("other", None)] {
+            let (base, _) = list_server().await;
+            let provider = openai::OpenAiProvider::new(&base, None);
+            assert_eq!(provider.context_window(id).await, expected);
+        }
+    }
+
     /// A llama.cpp-style server: `/v1/models` lists one model, `/props` answers with the given
     /// `chat_template_caps` (or a 404 when `None`). Returns the base URL and a `/props` hit counter.
     async fn llama_server(caps: Option<serde_json::Value>) -> (String, Arc<AtomicUsize>) {
