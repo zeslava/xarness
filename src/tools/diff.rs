@@ -847,7 +847,12 @@ mod tests {
         dir.file("notes.txt", "after\n");
         dir.file("new.rs", "fn private() {}\n");
         let out = Diff.run(args, &dir.0).await.unwrap();
-        assert!(out.starts_with("Changes vs HEAD.\nSignatures: added, removed, modified (signature unchanged)."), "{out}");
+        assert!(
+            out.starts_with(
+                "Changes vs HEAD.\nSignatures: added, removed, modified (signature unchanged)."
+            ),
+            "{out}"
+        );
         for expected in [
             "a.rs +1 -1",
             "removed: fn removed()",
