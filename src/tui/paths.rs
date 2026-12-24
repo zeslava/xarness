@@ -445,12 +445,20 @@ mod tests {
         paths.refresh("@ABC", 4, true);
         paths.receive().await;
         // Case-insensitive: exact "abc" first, then the subsequence "a_b_c".
-        let labels: Vec<_> = paths.completions().iter().map(|c| c.label.clone()).collect();
+        let labels: Vec<_> = paths
+            .completions()
+            .iter()
+            .map(|c| c.label.clone())
+            .collect();
         assert_eq!(labels, vec!["abc", "a_b_c"]);
         // Matching stays inside one segment: "UT" matches only within src/.
         paths.refresh("@src/UT", 7, true);
         paths.receive().await;
-        let labels: Vec<_> = paths.completions().iter().map(|c| c.label.clone()).collect();
+        let labels: Vec<_> = paths
+            .completions()
+            .iter()
+            .map(|c| c.label.clone())
+            .collect();
         assert_eq!(labels, vec!["src/Utils.rs"]);
         std::fs::remove_dir_all(root).unwrap();
     }
