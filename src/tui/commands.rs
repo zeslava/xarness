@@ -113,7 +113,7 @@ fn ranked(
     found.into_iter().map(|(_, c)| c).collect()
 }
 
-fn is_subsequence(needle: &str, haystack: &str) -> bool {
+pub(super) fn is_subsequence(needle: &str, haystack: &str) -> bool {
     let mut hay = haystack.chars();
     needle.chars().all(|c| hay.any(|h| h == c))
 }

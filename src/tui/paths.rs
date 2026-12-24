@@ -215,13 +215,32 @@ impl Paths {
             return Vec::new();
         };
         let (dir, name) = split(&m.prefix);
-        self.entries
+        // Rank case-insensitively like slash commands: exact, prefix, then subsequence.
+        // Only the entry name (the segment after the last slash) is matched, so a
+        // fuzzy match never crosses directory boundaries.
+        let typed = name.to_lowercase();
+        let mut ranked: Vec<(u8, &Entry)> = self
+            .entries
             .iter()
-            .filter(|e| {
-                e.name.starts_with(name) && (!e.name.starts_with('.') || name.starts_with('.'))
+            .filter(|e| !e.name.starts_with('.') || name.starts_with('.'))
+            .filter_map(|e| {
+                let hay = e.name.to_lowercase();
+                let rank = if hay == typed {
+                    0
+                } else if hay.starts_with(&typed) {
+                    1
+                } else if super::commands::is_subsequence(&typed, &hay) {
+                    2
+                } else {
+                    return None;
+                };
+                Some((rank, e))
             })
-            .take(100)
-            .map(|e| {
+            .collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        ranked
+            .into_iter()
+            .map(|(_, e)| {
                 let path = format!("{dir}{}{}", e.name, if e.directory { "/" } else { "" });
                 Completion {
                     label: path.clone(),
@@ -229,6 +248,7 @@ impl Paths {
                     insert: format!("@{}", quoted(&path)),
                 }
             })
+            .take(100)
             .collect()
     }
 
@@ -411,6 +431,27 @@ mod tests {
         paths.refresh("@\"my service/../ma\"", 18, true);
         paths.receive().await;
         assert_eq!(paths.completions()[0].label, "my service/../main.rs");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn path_completion_ranks_case_insensitively_within_a_segment() {
+        let root = std::env::temp_dir().join(format!("xarness-paths-ci-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("abc"), "").unwrap();
+        std::fs::write(root.join("a_b_c"), "").unwrap();
+        std::fs::write(root.join("src/Utils.rs"), "").unwrap();
+        let mut paths = Paths::new(root.clone());
+        paths.refresh("@ABC", 4, true);
+        paths.receive().await;
+        // Case-insensitive: exact "abc" first, then the subsequence "a_b_c".
+        let labels: Vec<_> = paths.completions().iter().map(|c| c.label.clone()).collect();
+        assert_eq!(labels, vec!["abc", "a_b_c"]);
+        // Matching stays inside one segment: "UT" matches only within src/.
+        paths.refresh("@src/UT", 7, true);
+        paths.receive().await;
+        let labels: Vec<_> = paths.completions().iter().map(|c| c.label.clone()).collect();
+        assert_eq!(labels, vec!["src/Utils.rs"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
