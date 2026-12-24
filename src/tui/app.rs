@@ -1042,16 +1042,16 @@ impl App {
                 }
                 // Arguments are cycled rather than inserted: inserting one would filter the
                 // list down to it. Enter takes the selected one.
-                KeyCode::Tab if self.input.contains(char::is_whitespace) => {
+                KeyCode::Tab if self.input[..self.byte_pos()].contains(char::is_whitespace) => {
                     self.completion = (self.completion + 1) % n;
                     return;
                 }
-                KeyCode::Tab => {
-                    self.input = selected.clone();
-                    self.cursor = self.input.chars().count();
-                    return;
+                // Complete only the part typed before the cursor; keep the rest of the line.
+                KeyCode::Tab | KeyCode::Enter => {
+                    let end = self.byte_pos();
+                    self.input.replace_range(0..end, selected);
+                    self.cursor = selected.chars().count();
                 }
-                KeyCode::Enter => self.input = selected.clone(),
                 _ => {}
             }
         }
@@ -1108,7 +1108,10 @@ impl App {
             .user_skills()
             .map(|s| (s.name.clone(), s.short_description(60)))
             .collect();
-        commands::complete(&self.input, skills, |name| self.arg_candidates(name))
+        // Complete only the text before the cursor, so a command typed mid-line works.
+        commands::complete(&self.input[..self.byte_pos()], skills, |name| {
+            self.arg_candidates(name)
+        })
     }
 
     fn user_skills(&self) -> impl Iterator<Item = &Skill> {
@@ -2381,6 +2384,7 @@ mod path_tests {
         key(&mut app, KeyCode::Char('o'));
         assert_eq!(app.input, "o");
         app.input = "/agents".into();
+        app.cursor = app.input.chars().count();
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.sidebar.screen, Screen::AgentList);
         assert!(app.history.is_empty());
