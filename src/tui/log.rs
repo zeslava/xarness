@@ -285,218 +285,6 @@ impl Rendered {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::app::ToolStatus;
-    use super::*;
-    use ratatui::{
-        Terminal,
-        backend::TestBackend,
-        widgets::{Paragraph, Wrap},
-    };
-
-    fn assert_matches_uncached(log: &Log, width: u16, height: u16, offset: u16) {
-        let entries: Vec<_> = log.entries.iter().map(|e| e.entry.clone()).collect();
-        let text = ui::log_text(&entries, width);
-        let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
-        let mut cached = Terminal::new(TestBackend::new(width, height)).unwrap();
-        let mut reference = Terminal::new(TestBackend::new(width, height)).unwrap();
-        cached
-            .draw(|f| {
-                let mut rendered = log.prepare(width);
-                assert_eq!(rendered.total, paragraph.line_count(width));
-                rendered.paint(f.area(), offset as usize, f.buffer_mut());
-            })
-            .unwrap();
-        reference
-            .draw(|f| f.render_widget(paragraph.clone().scroll((offset, 0)), f.area()))
-            .unwrap();
-        assert_eq!(cached.backend().buffer(), reference.backend().buffer());
-    }
-
-    #[test]
-    fn cached_view_matches_full_render_after_mutations_and_resize() {
-        let mut log = Log::from(vec![
-            Entry::User("a long prompt that wraps onto several lines".into()),
-            Entry::Assistant("**hello**\n\n```rust\nlet x = 1;\n```\n\n| key | value |\n|---|---|\n| first | a long value that wraps |".into()),
-        ]);
-        for (width, height, offset) in [(40, 10, 0), (12, 4, 2), (40, 3, 1)] {
-            assert_matches_uncached(&log, width, height, offset);
-        }
-        if let Some(Entry::Assistant(text)) = log.last_mut() {
-            text.push_str("\nmore text");
-        }
-        assert_matches_uncached(&log, 20, 5, 1);
-        log.push(Entry::Tool {
-            name: "edit_file".into(),
-            arguments: r#"{"old_string":"a\nb","new_string":"a\nc"}"#.into(),
-            agent: None,
-            status: ToolStatus::Running,
-        });
-        assert_matches_uncached(&log, 30, 12, 0);
-        log.update_where(
-            |e| matches!(e, Entry::Tool { .. }),
-            |e| {
-                if let Entry::Tool { status, .. } = e {
-                    *status = ToolStatus::Done;
-                }
-            },
-        );
-        assert_matches_uncached(&log, 30, 12, 0);
-        log.retain(|e| !matches!(e, Entry::Tool { .. }));
-        assert_matches_uncached(&log, 30, 12, 0);
-        log.clear();
-        assert_matches_uncached(&log, 30, 12, 0);
-        log = vec![Entry::Info("session resumed".into())].into();
-        assert_matches_uncached(&log, 30, 12, 0);
-    }
-
-    #[test]
-    fn unchanged_frames_reuse_text_and_viewport() {
-        let mut log = Log::from(vec![
-            Entry::Assistant("**finished**".into()),
-            Entry::Assistant("stream".into()),
-        ]);
-        let area = Rect::new(2, 1, 25, 4);
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 40, 10));
-        for _ in 0..100 {
-            log.prepare(area.width).paint(area, 0, &mut buffer);
-        }
-        assert_eq!(log.cache.borrow().builds, 1);
-        assert_eq!(log.cache.borrow().paints, 1);
-        if let Some(Entry::Assistant(text)) = log.last_mut() {
-            text.push_str(" delta");
-        }
-        assert!(log.entries[0].text.get().is_some());
-        assert!(log.entries[1].text.get().is_none());
-        log.prepare(area.width).paint(area, 0, &mut buffer);
-        assert_eq!(log.cache.borrow().builds, 2);
-        assert_eq!(log.cache.borrow().paints, 2);
-        // Geometry changes lay out the cached documents without parsing them again.
-        log.prepare(15)
-            .paint(Rect::new(0, 0, 15, 3), 1, &mut buffer);
-        assert_eq!(log.cache.borrow().builds, 3);
-        assert_eq!(log.cache.borrow().paints, 3);
-    }
-
-    #[test]
-    fn whitespace_unicode_and_styles_match_paragraph() {
-        for content in [
-            "    indented words   with spaces",
-            "a\t b\u{00a0}c\u{200b}d",
-            "界界 e\u{301}  **bold**  end",
-            "aaaaaaaaaaaaaaaaaaaaaa",
-            "   ",
-            "\n\n",
-        ] {
-            let log = Log::from(vec![Entry::Assistant(content.into())]);
-            for width in 1..16 {
-                for offset in 0..5 {
-                    assert_matches_uncached(&log, width, 4, offset);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn long_documents_and_single_lines_address_rows_past_u16() {
-        let log = Log::from(vec![Entry::Info(
-            (0..80000).map(|i| format!("row{i}\n")).collect(),
-        )]);
-        let prepared = log.prepare(20);
-        assert!(prepared.total > 80000);
-        assert!(prepared.window(65536, 1).to_string().contains("row65536"));
-        drop(prepared);
-        let log = Log::from(vec![Entry::Assistant(format!("{}Z", "a".repeat(140000)))]);
-        let prepared = log.prepare(2);
-        assert!(prepared.total > 65536);
-        assert!(prepared.window(70000, 1).to_string().contains('Z'));
-        drop(prepared);
-        let log = Log::from(vec![Entry::Assistant(format!(
-            "**{}Z**",
-            "界e\u{301}".repeat(70000)
-        ))]);
-        let prepared = log.prepare(3);
-        assert_eq!(prepared.window(65536, 1).to_string(), "界e\u{301}");
-        assert!(prepared.window(70000, 1).to_string().contains('Z'));
-    }
-
-    #[test]
-    fn viewport_preserves_source_across_growth_resize_and_empty_areas() {
-        let mut log = Log::from(vec![Entry::Info(
-            (0..100)
-                .map(|i| format!("passage-{i} words words words words\n"))
-                .collect(),
-        )]);
-        let mut view = Viewport::default();
-        view.update(&log, Rect::new(0, 0, 30, 8));
-        view.scroll(&log, -35);
-        let anchor = view.anchor.unwrap();
-        let before = view.top;
-        let unseen = view.unseen;
-        view.update(&log, Rect::new(0, 0, 12, 8));
-        assert_eq!(view.unseen, unseen);
-        assert_eq!(log.prepare(12).rows[view.top].origin.entry, anchor.entry);
-        assert_eq!(log.prepare(12).rows[view.top].origin.line, anchor.line);
-        view.update(&log, Rect::new(0, 0, 30, 8));
-        assert_eq!(view.top, before);
-        log.push(Entry::Info("new text\n".repeat(10)));
-        view.update(&log, Rect::new(0, 0, 20, 8));
-        assert!(view.unseen > 0);
-        assert_eq!(log.prepare(20).rows[view.top].origin.line, anchor.line);
-        let top = view.top;
-        view.update(&log, Rect::default());
-        assert_eq!(view.top, top);
-        assert!(!view.follow);
-        view.update(&log, Rect::new(0, 0, 30, 8));
-        view.end();
-        view.update(&log, Rect::new(0, 0, 30, 8));
-        assert_eq!(view.unseen, 0);
-        assert_eq!(view.top, log.prepare(30).total - 8);
-    }
-
-    #[test]
-    fn same_row_growth_sets_unseen_and_clear_does_not_reuse_source_identity() {
-        let mut log = Log::from(vec![Entry::Info("short".into())]);
-        let mut view = Viewport::default();
-        view.update(&log, Rect::new(0, 0, 80, 1));
-        view.home(&log);
-        let first = log.entries[0].key;
-        if let Some(Entry::Info(s)) = log.last_mut() {
-            s.push('!');
-        }
-        view.update(&log, Rect::new(0, 0, 80, 1));
-        assert!(view.unseen > 0);
-        log.clear();
-        log.push(Entry::Info("replacement".into()));
-        assert!(log.entries[0].key > first);
-    }
-
-    #[test]
-    fn tables_reflow_after_resize_and_streamed_cell_updates() {
-        let mut log = Log::from(vec![Entry::Assistant(
-            "| key | value |\n|---|---|\n| a | abcdefghijklmnop |".into(),
-        )]);
-        let wide = log.prepare(40).text.to_string();
-        let narrow = log.prepare(15).text.to_string();
-        assert_ne!(wide, narrow);
-        assert!(
-            log.prepare(15)
-                .text
-                .lines
-                .iter()
-                .all(|line| line.width() <= 15)
-        );
-        assert_eq!(log.prepare(40).text.to_string(), wide);
-        if let Some(Entry::Assistant(text)) = log.last_mut() {
-            text.push_str("\n| b | more text |");
-        }
-        let rendered = log.prepare(15);
-        assert!(rendered.text.lines.iter().all(|line| line.width() <= 15));
-        assert!(rendered.text.to_string().contains("more"));
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Anchor {
     entry: usize,
@@ -726,5 +514,217 @@ impl Viewport {
     pub fn end(&mut self) {
         self.follow = true;
         self.unseen = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::app::ToolStatus;
+    use super::*;
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        widgets::{Paragraph, Wrap},
+    };
+
+    fn assert_matches_uncached(log: &Log, width: u16, height: u16, offset: u16) {
+        let entries: Vec<_> = log.entries.iter().map(|e| e.entry.clone()).collect();
+        let text = ui::log_text(&entries, width);
+        let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+        let mut cached = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut reference = Terminal::new(TestBackend::new(width, height)).unwrap();
+        cached
+            .draw(|f| {
+                let mut rendered = log.prepare(width);
+                assert_eq!(rendered.total, paragraph.line_count(width));
+                rendered.paint(f.area(), offset as usize, f.buffer_mut());
+            })
+            .unwrap();
+        reference
+            .draw(|f| f.render_widget(paragraph.clone().scroll((offset, 0)), f.area()))
+            .unwrap();
+        assert_eq!(cached.backend().buffer(), reference.backend().buffer());
+    }
+
+    #[test]
+    fn cached_view_matches_full_render_after_mutations_and_resize() {
+        let mut log = Log::from(vec![
+            Entry::User("a long prompt that wraps onto several lines".into()),
+            Entry::Assistant("**hello**\n\n```rust\nlet x = 1;\n```\n\n| key | value |\n|---|---|\n| first | a long value that wraps |".into()),
+        ]);
+        for (width, height, offset) in [(40, 10, 0), (12, 4, 2), (40, 3, 1)] {
+            assert_matches_uncached(&log, width, height, offset);
+        }
+        if let Some(Entry::Assistant(text)) = log.last_mut() {
+            text.push_str("\nmore text");
+        }
+        assert_matches_uncached(&log, 20, 5, 1);
+        log.push(Entry::Tool {
+            name: "edit_file".into(),
+            arguments: r#"{"old_string":"a\nb","new_string":"a\nc"}"#.into(),
+            agent: None,
+            status: ToolStatus::Running,
+        });
+        assert_matches_uncached(&log, 30, 12, 0);
+        log.update_where(
+            |e| matches!(e, Entry::Tool { .. }),
+            |e| {
+                if let Entry::Tool { status, .. } = e {
+                    *status = ToolStatus::Done;
+                }
+            },
+        );
+        assert_matches_uncached(&log, 30, 12, 0);
+        log.retain(|e| !matches!(e, Entry::Tool { .. }));
+        assert_matches_uncached(&log, 30, 12, 0);
+        log.clear();
+        assert_matches_uncached(&log, 30, 12, 0);
+        log = vec![Entry::Info("session resumed".into())].into();
+        assert_matches_uncached(&log, 30, 12, 0);
+    }
+
+    #[test]
+    fn unchanged_frames_reuse_text_and_viewport() {
+        let mut log = Log::from(vec![
+            Entry::Assistant("**finished**".into()),
+            Entry::Assistant("stream".into()),
+        ]);
+        let area = Rect::new(2, 1, 25, 4);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 40, 10));
+        for _ in 0..100 {
+            log.prepare(area.width).paint(area, 0, &mut buffer);
+        }
+        assert_eq!(log.cache.borrow().builds, 1);
+        assert_eq!(log.cache.borrow().paints, 1);
+        if let Some(Entry::Assistant(text)) = log.last_mut() {
+            text.push_str(" delta");
+        }
+        assert!(log.entries[0].text.get().is_some());
+        assert!(log.entries[1].text.get().is_none());
+        log.prepare(area.width).paint(area, 0, &mut buffer);
+        assert_eq!(log.cache.borrow().builds, 2);
+        assert_eq!(log.cache.borrow().paints, 2);
+        // Geometry changes lay out the cached documents without parsing them again.
+        log.prepare(15)
+            .paint(Rect::new(0, 0, 15, 3), 1, &mut buffer);
+        assert_eq!(log.cache.borrow().builds, 3);
+        assert_eq!(log.cache.borrow().paints, 3);
+    }
+
+    #[test]
+    fn whitespace_unicode_and_styles_match_paragraph() {
+        for content in [
+            "    indented words   with spaces",
+            "a\t b\u{00a0}c\u{200b}d",
+            "界界 e\u{301}  **bold**  end",
+            "aaaaaaaaaaaaaaaaaaaaaa",
+            "   ",
+            "\n\n",
+        ] {
+            let log = Log::from(vec![Entry::Assistant(content.into())]);
+            for width in 1..16 {
+                for offset in 0..5 {
+                    assert_matches_uncached(&log, width, 4, offset);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_documents_and_single_lines_address_rows_past_u16() {
+        let log = Log::from(vec![Entry::Info(
+            (0..80000).map(|i| format!("row{i}\n")).collect(),
+        )]);
+        let prepared = log.prepare(20);
+        assert!(prepared.total > 80000);
+        assert!(prepared.window(65536, 1).to_string().contains("row65536"));
+        drop(prepared);
+        let log = Log::from(vec![Entry::Assistant(format!("{}Z", "a".repeat(140000)))]);
+        let prepared = log.prepare(2);
+        assert!(prepared.total > 65536);
+        assert!(prepared.window(70000, 1).to_string().contains('Z'));
+        drop(prepared);
+        let log = Log::from(vec![Entry::Assistant(format!(
+            "**{}Z**",
+            "界e\u{301}".repeat(70000)
+        ))]);
+        let prepared = log.prepare(3);
+        assert_eq!(prepared.window(65536, 1).to_string(), "界e\u{301}");
+        assert!(prepared.window(70000, 1).to_string().contains('Z'));
+    }
+
+    #[test]
+    fn viewport_preserves_source_across_growth_resize_and_empty_areas() {
+        let mut log = Log::from(vec![Entry::Info(
+            (0..100)
+                .map(|i| format!("passage-{i} words words words words\n"))
+                .collect(),
+        )]);
+        let mut view = Viewport::default();
+        view.update(&log, Rect::new(0, 0, 30, 8));
+        view.scroll(&log, -35);
+        let anchor = view.anchor.unwrap();
+        let before = view.top;
+        let unseen = view.unseen;
+        view.update(&log, Rect::new(0, 0, 12, 8));
+        assert_eq!(view.unseen, unseen);
+        assert_eq!(log.prepare(12).rows[view.top].origin.entry, anchor.entry);
+        assert_eq!(log.prepare(12).rows[view.top].origin.line, anchor.line);
+        view.update(&log, Rect::new(0, 0, 30, 8));
+        assert_eq!(view.top, before);
+        log.push(Entry::Info("new text\n".repeat(10)));
+        view.update(&log, Rect::new(0, 0, 20, 8));
+        assert!(view.unseen > 0);
+        assert_eq!(log.prepare(20).rows[view.top].origin.line, anchor.line);
+        let top = view.top;
+        view.update(&log, Rect::default());
+        assert_eq!(view.top, top);
+        assert!(!view.follow);
+        view.update(&log, Rect::new(0, 0, 30, 8));
+        view.end();
+        view.update(&log, Rect::new(0, 0, 30, 8));
+        assert_eq!(view.unseen, 0);
+        assert_eq!(view.top, log.prepare(30).total - 8);
+    }
+
+    #[test]
+    fn same_row_growth_sets_unseen_and_clear_does_not_reuse_source_identity() {
+        let mut log = Log::from(vec![Entry::Info("short".into())]);
+        let mut view = Viewport::default();
+        view.update(&log, Rect::new(0, 0, 80, 1));
+        view.home(&log);
+        let first = log.entries[0].key;
+        if let Some(Entry::Info(s)) = log.last_mut() {
+            s.push('!');
+        }
+        view.update(&log, Rect::new(0, 0, 80, 1));
+        assert!(view.unseen > 0);
+        log.clear();
+        log.push(Entry::Info("replacement".into()));
+        assert!(log.entries[0].key > first);
+    }
+
+    #[test]
+    fn tables_reflow_after_resize_and_streamed_cell_updates() {
+        let mut log = Log::from(vec![Entry::Assistant(
+            "| key | value |\n|---|---|\n| a | abcdefghijklmnop |".into(),
+        )]);
+        let wide = log.prepare(40).text.to_string();
+        let narrow = log.prepare(15).text.to_string();
+        assert_ne!(wide, narrow);
+        assert!(
+            log.prepare(15)
+                .text
+                .lines
+                .iter()
+                .all(|line| line.width() <= 15)
+        );
+        assert_eq!(log.prepare(40).text.to_string(), wide);
+        if let Some(Entry::Assistant(text)) = log.last_mut() {
+            text.push_str("\n| b | more text |");
+        }
+        let rendered = log.prepare(15);
+        assert!(rendered.text.lines.iter().all(|line| line.width() <= 15));
+        assert!(rendered.text.to_string().contains("more"));
     }
 }
