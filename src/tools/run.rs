@@ -292,18 +292,27 @@ mod tests {
         let still_running = !running.is_finished();
         running.abort();
         let cancelled = running.await.unwrap_err().is_cancelled();
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        // The background job writes on its own clock; poll for its survival
+        // instead of racing a fixed sleep on a loaded runner.
+        let survived = tokio::time::timeout(Duration::from_secs(2), async {
+            while !root.join("background").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        // Give a leaked descendant its full window before asserting its absence.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let leaked = root.join("foreground").exists();
-        let survived = root.join("background").exists();
         drop(jobs);
         std::fs::remove_dir_all(root).unwrap();
         ready.unwrap();
         assert!(still_running && cancelled);
-        assert!(!leaked, "a cancelled foreground descendant kept running");
         assert!(
             survived,
             "cancelling a foreground command stopped a background job"
         );
+        assert!(!leaked, "a cancelled foreground descendant kept running");
     }
 
     #[tokio::test(flavor = "current_thread")]
