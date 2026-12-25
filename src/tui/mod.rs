@@ -1,6 +1,7 @@
 mod app;
 mod clipboard;
 mod commands;
+mod info;
 mod location;
 mod log;
 mod markdown;

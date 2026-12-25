@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::message::{Message, ToolCall};
 
+#[derive(Clone)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,

@@ -7,7 +7,10 @@ use std::cell::{OnceCell, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use super::{app::Entry, markdown, ui};
+use super::{
+    app::{Entry, McpPane},
+    info, markdown, ui,
+};
 use ratatui::{
     buffer::{Buffer, CellWidth},
     layout::Rect,
@@ -22,6 +25,10 @@ struct CachedEntry {
 
 enum EntryText {
     Static(Text<'static>),
+    Mcp {
+        pane: McpPane,
+        layout: RefCell<Option<(u16, Text<'static>)>>,
+    },
     Markdown {
         doc: markdown::Document,
         compact: bool,
@@ -37,6 +44,11 @@ impl EntryText {
                 compact: matches!(entry, Entry::CompactSummary(_)),
                 layout: RefCell::new(None),
             },
+            // Descriptions wrap to the pane width, so the lines depend on it.
+            Entry::Mcp(pane) => Self::Mcp {
+                pane: pane.clone(),
+                layout: RefCell::new(None),
+            },
             _ => Self::Static(ui::log_text(std::slice::from_ref(entry), u16::MAX)),
         }
     }
@@ -44,6 +56,16 @@ impl EntryText {
     fn render(&self, width: u16) -> Text<'static> {
         match self {
             Self::Static(text) => text.clone(),
+            Self::Mcp { pane, layout } => {
+                if let Some((cached_width, text)) = &*layout.borrow()
+                    && *cached_width == width
+                {
+                    return text.clone();
+                }
+                let text = Text::from(info::mcp_lines(pane, width));
+                *layout.borrow_mut() = Some((width, text.clone()));
+                text
+            }
             Self::Markdown {
                 doc,
                 compact,

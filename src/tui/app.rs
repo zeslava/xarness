@@ -39,6 +39,13 @@ const PASTE_PREVIEW_EDGE: usize = 5;
 
 type McpStatus = Vec<(String, Result<Vec<ToolSpec>, String>)>;
 
+/// Sidebar MCP pane content: whether servers are configured at all and their latest status.
+#[derive(Clone)]
+pub struct McpPane {
+    pub configured: bool,
+    pub status: Option<McpStatus>,
+}
+
 #[derive(Clone, Copy)]
 pub enum FlashKind {
     Info,
@@ -91,6 +98,9 @@ pub enum Entry {
     },
     Info(String),
     Error(String),
+    /// Sidebar-only panes, rendered by `info` with the chat palette.
+    Mcp(McpPane),
+    Stats(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1772,8 +1782,11 @@ impl App {
                 self.log.push(Entry::Info(msg));
             }
             Command::Mcp => {
-                let msg = self.mcp_status();
-                self.sidebar.update_mcp(msg);
+                let pane = McpPane {
+                    configured: !self.config.mcp.is_empty(),
+                    status: self.mcp.clone(),
+                };
+                self.sidebar.update_mcp(pane);
                 self.sidebar.open_mcp();
                 self.selection = None;
             }
@@ -2076,7 +2089,10 @@ impl App {
             .map(Vec::len)
             .sum();
         self.mcp = Some(status);
-        self.sidebar.update_mcp(self.mcp_status());
+        self.sidebar.update_mcp(McpPane {
+            configured: !self.config.mcp.is_empty(),
+            status: self.mcp.clone(),
+        });
         if total == 0 {
             return;
         }
@@ -2254,40 +2270,6 @@ impl App {
             out.push_str(&format!("\n! {w}"));
         }
         out
-    }
-
-    fn mcp_status(&self) -> String {
-        if self.config.mcp.is_empty() {
-            return "mcp: no servers configured".into();
-        }
-        let Some(status) = &self.mcp else {
-            return "mcp: connecting…".into();
-        };
-        if status.is_empty() {
-            return "mcp: all servers disabled".into();
-        }
-        status
-            .iter()
-            .map(|(name, res)| match res {
-                Ok(tools) => {
-                    let mut block = format!("mcp {name}: {} tools", tools.len());
-                    for tool in tools {
-                        block.push_str(&format!("\n  {}", tool.name));
-                        let description = tool.description.trim();
-                        if description.is_empty() {
-                            block.push_str("\n    (no description)");
-                        } else {
-                            for line in description.lines() {
-                                block.push_str(&format!("\n    {line}"));
-                            }
-                        }
-                    }
-                    block
-                }
-                Err(e) => format!("mcp {name}: failed: {e}"),
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n")
     }
 
     fn push_log(&mut self, entry: Entry) {
@@ -2810,7 +2792,7 @@ mod path_tests {
         app.command(Command::Mcp);
         assert_eq!(
             app.sidebar.mcp.prepare(80).text.to_string().trim(),
-            "mcp: no servers configured"
+            "○ no servers configured"
         );
         app.config.mcp =
             serde_json::from_value(serde_json::json!({"fixture":{"command":"unused"}})).unwrap();
@@ -2836,14 +2818,9 @@ mod path_tests {
             "fixture".into(),
             Err(anyhow::anyhow!("fixture error")),
         )]);
-        assert!(
-            app.sidebar
-                .mcp
-                .prepare(80)
-                .text
-                .to_string()
-                .contains("failed: fixture error")
-        );
+        let text = app.sidebar.mcp.prepare(80).text.to_string();
+        assert!(text.contains("fixture ✗ failed"), "{text}");
+        assert!(text.contains("fixture error"), "{text}");
         app.mcp = Some(vec![
             ("zero".into(), Ok(Vec::new())),
             (
@@ -2855,15 +2832,14 @@ mod path_tests {
                 }]),
             ),
         ]);
-        let existing = app.mcp_status();
         app.command(Command::Mcp);
         let text = app.sidebar.mcp.prepare(80).text.to_string();
-        assert!(text.contains("zero: 0 tools"));
+        assert!(text.contains("zero ✓ 0 tools"), "{text}");
         assert!(text.contains("server__tool"));
         assert!(text.contains("full description"));
         app.command(Command::Agents);
         app.command(Command::Mcp);
-        assert_eq!(app.mcp_status(), existing);
+        assert_eq!(app.sidebar.mcp.prepare(80).text.to_string(), text);
         assert!(app.history.is_empty());
         assert_eq!(app.log.prepare(80).text.to_string(), initial_log);
         app.writer.shutdown().await.unwrap();

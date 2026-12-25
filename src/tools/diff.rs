@@ -1,5 +1,5 @@
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -74,7 +74,10 @@ impl Args {
         self.mode == Mode::Auto && self.context.is_none() && self.hunk.is_none()
     }
 
-    fn paths(&self, root: &Path) -> Result<Vec<String>> {
+    /// Resolved file targets. An empty result means a repo-wide overview.
+    /// Paths may leave the working directory: each one is diffed inside the
+    /// Git repository that contains it (approval is required upstream).
+    fn targets(&self, root: &Path) -> Result<Vec<PathBuf>> {
         let Some(paths) = &self.path else {
             ensure!(
                 self.symbol.is_none()
@@ -83,7 +86,7 @@ impl Args {
                     && self.mode != Mode::Patch,
                 "provide path for targeted changes"
             );
-            return Ok(vec![".".into()]);
+            return Ok(vec![]);
         };
         ensure!(
             self.context.is_none_or(|n| n <= 50),
@@ -107,16 +110,12 @@ impl Args {
         let mut files = Vec::new();
         for path in paths.items() {
             let full = super::resolve_path(root, path)?;
-            let rel = full
-                .strip_prefix(root)
-                .context("diff only covers the working directory")?;
             ensure!(
-                !rel.as_os_str().is_empty() && !full.is_dir(),
+                !full.is_dir(),
                 "provide file paths or omit path for an overview"
             );
-            let file = rel.to_string_lossy().into_owned();
-            if !files.contains(&file) {
-                files.push(file);
+            if !files.contains(&full) {
+                files.push(full);
             }
         }
         ensure!(!files.is_empty(), "provide at least one file");
@@ -136,7 +135,7 @@ impl Tool for Diff {
             parameters: json!({
                 "type":"object",
                 "properties":{
-                    "path":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"minItems":1}],"description":"File or files"},
+                    "path":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"minItems":1}],"description":"File or files. A path may leave the working directory; it is diffed inside the Git repository that contains it."},
                     "mode":{"type":"string","enum":["auto","patch","signatures"],"description":"patch requests full changes. Oversized batches index large files. signatures lists affected declarations across the working directory or selected files."},
                     "context":{"type":"integer","minimum":0,"maximum":50,"description":"Force patch with this many context lines (default 1, 0 for changes only)"},
                     "symbol":{"type":"string","description":"Matching hunks for a definition in one file"},
@@ -166,10 +165,10 @@ pub(super) async fn run_with_budget(args: Value, root: &Path, cap: usize) -> Res
     .context("git diff timed out")?
 }
 
-async fn git(root: &Path, args: &[&str]) -> Result<String> {
+async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let mut command = Command::new("git");
     command
-        .current_dir(root)
+        .current_dir(dir)
         .args([
             "--literal-pathspecs",
             "--no-optional-locks",
@@ -192,22 +191,72 @@ async fn git(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 async fn inspect(root: &Path, mut args: Args, cap: usize) -> Result<String> {
-    let paths = args.paths(root)?;
+    let targets = args.targets(root)?;
+    // Targets outside the working directory are diffed inside the Git
+    // repository that contains them, relative to its top level.
+    let mut tops: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut jobs: Vec<(PathBuf, String)> = Vec::with_capacity(targets.len() + 1);
+    if targets.is_empty() {
+        jobs.push((root.to_path_buf(), ".".into()));
+    } else {
+        for full in &targets {
+            let (cwd, rel) = match full.strip_prefix(root) {
+                Ok(rel) => (root.to_path_buf(), rel.to_string_lossy().into_owned()),
+                Err(_) => {
+                    let parent = full.parent().context("file path has no parent")?;
+                    let top = match tops.get(parent).cloned() {
+                        Some(top) => top,
+                        None => {
+                            let top = git(parent, &["rev-parse", "--show-toplevel"])
+                                .await
+                                .context("path is not inside a Git repository")
+                                .map(|out| PathBuf::from(out.trim()))?;
+                            tops.insert(parent.to_path_buf(), top.clone());
+                            top
+                        }
+                    };
+                    let rel = full
+                        .strip_prefix(&top)
+                        .context("diff path escaped its repository")?;
+                    (top, rel.to_string_lossy().into_owned())
+                }
+            };
+            jobs.push((cwd, rel));
+        }
+    }
     // An unborn branch has no HEAD. hash-object without -w does not write objects.
-    let base = match git(root, &["rev-parse", "--verify", "HEAD"]).await {
-        Ok(id) => id,
-        Err(_) => git(root, &["hash-object", "-t", "tree", "--stdin"]).await?,
-    };
-    let batch = paths.len() > 1 && args.mode != Mode::Signatures;
+    let mut bases: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let batch = targets.len() > 1 && args.mode != Mode::Signatures;
     // Decide which patches fit only after seeing all file sizes.
     if batch {
         args.mode = Mode::Patch;
     }
-    let mut files = Vec::with_capacity(paths.len());
-    for path in paths {
-        let mut file = inspect_path(root, base.trim(), &path, &args).await?;
+    let mut files = Vec::with_capacity(jobs.len());
+    for (i, (cwd, rel)) in jobs.iter().enumerate() {
+        let base = match bases.get(cwd).cloned() {
+            Some(base) => base,
+            None => {
+                let base = match git(cwd, &["rev-parse", "--verify", "HEAD"]).await {
+                    Ok(id) => id.trim().to_owned(),
+                    Err(_) => git(cwd, &["hash-object", "-t", "tree", "--stdin"])
+                        .await?
+                        .trim()
+                        .to_owned(),
+                };
+                bases.insert(cwd.clone(), base.clone());
+                base
+            }
+        };
+        let mut file = inspect_path(cwd, &base, rel, &args).await?;
         if file.is_empty() && args.path.is_some() {
-            file = format!("{path}: no local changes found.\n");
+            // Keep the in-root message on the relative path as before; show the
+            // resolved path for targets that live outside the working directory.
+            let shown = if cwd.as_path() == root {
+                rel.clone()
+            } else {
+                targets[i].display().to_string()
+            };
+            file = format!("{shown}: no local changes found.\n");
         }
         files.push(file);
     }
@@ -289,7 +338,7 @@ fn batch_output(files: Vec<String>, cap: usize, context: usize) -> String {
     views.concat()
 }
 
-async fn inspect_path(root: &Path, base: &str, relative: &str, args: &Args) -> Result<String> {
+async fn inspect_path(cwd: &Path, base: &str, relative: &str, args: &Args) -> Result<String> {
     let diff = [
         "diff",
         "--relative",
@@ -303,7 +352,7 @@ async fn inspect_path(root: &Path, base: &str, relative: &str, args: &Args) -> R
     // Avoid materializing a repository-wide patch just to list files. Raw paths
     // from -z also work with tabs, spaces and Git pathspec metacharacters.
     let stats = git(
-        root,
+        cwd,
         &[&diff[..], &["--numstat", "-z", "--", relative]].concat(),
     )
     .await?;
@@ -336,15 +385,15 @@ async fn inspect_path(root: &Path, base: &str, relative: &str, args: &Args) -> R
         }
         annotated += 1;
         let context = format!("-U{}", args.context.unwrap_or(1));
-        let patch = git(root, &[&diff[..], &[&context, "--", path]].concat()).await?;
+        let patch = git(cwd, &[&diff[..], &[&context, "--", path]].concat()).await?;
         let (_, body) = patch
             .split_once('\n')
             .context("file changed during diff, retry")?;
-        result.push_str(&render(root, base, path, &summary, body, args).await?);
+        result.push_str(&render(cwd, base, path, &summary, body, args).await?);
     }
     if args.path.is_none() || result.is_empty() {
         let others = git(
-            root,
+            cwd,
             &[
                 "ls-files",
                 "--others",
@@ -427,7 +476,7 @@ fn names(defs: BTreeSet<&str>, limit: usize) -> String {
 }
 
 async fn render(
-    root: &Path,
+    cwd: &Path,
     base: &str,
     path: &str,
     summary: &str,
@@ -469,7 +518,7 @@ async fn render(
     if args.hunk.is_none()
         && let Some(config) = repomap::languages().for_path(path)
     {
-        let full = root.join(path);
+        let full = cwd.join(path);
         let mut ctx = TagsContext::new();
         if full.symlink_metadata().is_ok_and(|m| m.is_file())
             && let Ok(text) = std::fs::read_to_string(full)
@@ -477,7 +526,7 @@ async fn render(
             new = repomap::navigation_defs(&mut ctx, config, &text);
         }
         if !metadata.contains("new file mode")
-            && let Ok(text) = git(root, &["cat-file", "blob", &format!("{base}:./{path}")]).await
+            && let Ok(text) = git(cwd, &["cat-file", "blob", &format!("{base}:./{path}")]).await
         {
             old = repomap::navigation_defs(&mut ctx, config, &text);
         }
@@ -940,13 +989,62 @@ mod tests {
             out.contains("lib.rs +0 -1") && out.contains("gone") && !out.contains("outside"),
             "{out}"
         );
+        // An explicit path may leave the working directory and diff inside the
+        // repository that contains it, even when a pathless overview stays scoped.
+        let out = Diff
+            .run(json!({"path":"../outside.rs"}), &sub)
+            .await
+            .unwrap();
+        assert!(
+            out.contains("outside.rs") && out.contains("fn changed"),
+            "{out}"
+        );
         for args in [
-            json!({"path":"../outside.rs"}),
             json!({"hunk":1}),
             json!({"path":"lib.rs","hunk":0}),
             json!({"path":"lib.rs","symbol":"gone","hunk":1}),
         ] {
             assert!(Diff.run(args, &sub).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn paths_outside_the_root_diff_in_their_own_repository() {
+        let dir = Workspace::new();
+        std::fs::create_dir(dir.0.join("a")).unwrap();
+        std::fs::create_dir(dir.0.join("b")).unwrap();
+        let (a, b) = (dir.0.join("a"), dir.0.join("b"));
+        for repo in [&a, &b] {
+            git(repo, &["init", "-q"]).await.unwrap();
+        }
+        std::fs::write(b.join("lib.rs"), "fn f() { old(); }\n").unwrap();
+        std::fs::write(dir.0.join("loose.rs"), "not tracked\n").unwrap();
+        git(&b, &["add", "."]).await.unwrap();
+        git(
+            &b,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--no-gpg-sign",
+                "-qm",
+                "initial",
+            ],
+        )
+        .await
+        .unwrap();
+        std::fs::write(b.join("lib.rs"), "fn f() { new(); }\n").unwrap();
+        let out = Diff
+            .run(json!({"path": ["../b/lib.rs"]}), &a)
+            .await
+            .unwrap();
+        assert!(
+            out.contains("lib.rs +1 -1") && out.contains("fn f"),
+            "{out}"
+        );
+        // A file outside every Git repository is still an error.
+        assert!(Diff.run(json!({"path":"../loose.rs"}), &a).await.is_err());
     }
 }

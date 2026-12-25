@@ -436,7 +436,7 @@ Diagnostic `meta` records contain timestamps, version, model, request IDs, windo
 
 At startup, xarness checks whether the working directory is inside a Git worktree. The `diff` tool is unavailable outside a worktree or when Git is missing. Restart xarness after `git init` to enable it.
 
-The `diff` tool shows changes under the working directory against `HEAD`. It combines staged and unstaged edits and shows renames as deletions and additions.
+The `diff` tool shows changes under the working directory against `HEAD`. It combines staged and unstaged edits and shows renames as deletions and additions. An explicit `path` may point outside the working directory; it is then diffed inside the Git repository that contains it, and the request requires approval like any other outside-root path.
 
 - `diff()` lists files, added and deleted line counts, and changed definitions for supported languages. The overview checks definitions in up to 32 files with at most 5000 changed lines each. Untracked files are marked with `?`. Use `read` for their contents.
 - `diff(path="src/agent.rs")` shows a patch with one context line. Large patches default to a numbered hunk index. Use `mode="patch"` to request the contents directly. When output exceeds the budget, the tool saves the complete result and provides a path and offset to continue with `read`.

@@ -12,7 +12,7 @@ use super::app::{
     APPROVAL_OPTIONS, App, Approval, DECLINE_OPTION, Entry, FlashKind, Phase, Selection, ToolStatus,
 };
 use super::{
-    markdown,
+    info, markdown,
     sidebar::{Screen, Sidebar},
 };
 use crate::domain::message::Access;
@@ -30,16 +30,17 @@ const SIDE_PANE_MIN_WIDTH: u16 = 100;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 // Markers must be single-width and without an emoji variant, or terminals disagree on their size.
 const PROMPT: &str = "❯ ";
-const TOOL_MARK: &str = "●";
+pub(super) const TOOL_MARK: &str = "●";
 // Static: blinking draws the eye, and the status line's spinner already shows activity.
-const TOOL_RUNNING_MARK: &str = "○";
+pub(super) const TOOL_RUNNING_MARK: &str = "○";
 const SUBAGENT_MARK: &str = "↳";
 const AGENT_MARK: &str = "◇";
 const WAIT_MARK: &str = "⏳";
-const OUTPUT_BAR: &str = "│";
+pub(super) const OUTPUT_BAR: &str = "│";
 const NEWLINE_MARK: &str = " ↵ ";
 const UNSEEN_MARK: &str = "↓";
-const OK_MARK: &str = "✓";
+pub(super) const OK_MARK: &str = "✓";
+pub(super) const CROSS_MARK: &str = "✗";
 
 pub fn draw(f: &mut Frame, app: &mut App, now: Instant) -> Option<u64> {
     // The input line is the decline reason; while a question is on display it is shown
@@ -837,6 +838,8 @@ pub(super) fn log_text(log: &[Entry], width: u16) -> Text<'static> {
                 t.lines()
                     .map(|l| Line::styled(l.to_string(), Style::new().fg(Color::Red))),
             ),
+            Entry::Mcp(pane) => lines.extend(info::mcp_lines(pane, width)),
+            Entry::Stats(t) => lines.extend(info::stats_lines(t)),
         }
         lines.push(Line::default());
     }

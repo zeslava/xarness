@@ -1,6 +1,6 @@
 //! Visit-scoped inspection. No task handles, policy, reports or persisted history live here.
 use super::{
-    app::{Entry, Selection, ToolStatus},
+    app::{Entry, McpPane, Selection, ToolStatus},
     log::{Log, Viewport},
     ui::selected_text,
 };
@@ -67,7 +67,6 @@ pub(super) struct Sidebar {
     pub back: Rect,
     pub hits: Vec<(Rect, ExecutionId)>,
     pub mcp: Log,
-    mcp_text: Option<String>,
     pub mcp_view: Viewport,
     pub stats: Log,
     stats_text: Option<String>,
@@ -260,12 +259,9 @@ impl Sidebar {
             _ => None,
         }
     }
-    pub fn update_mcp(&mut self, text: String) {
-        if self.mcp_text.as_ref() != Some(&text) {
-            self.mcp.clear();
-            self.mcp.push(Entry::Info(text.clone()));
-            self.mcp_text = Some(text);
-        }
+    pub fn update_mcp(&mut self, pane: McpPane) {
+        self.mcp.clear();
+        self.mcp.push(Entry::Mcp(pane));
     }
     pub fn open_mcp(&mut self) {
         self.begin();
@@ -274,7 +270,7 @@ impl Sidebar {
     pub fn update_stats(&mut self, text: String) {
         if self.stats_text.as_ref() != Some(&text) {
             self.stats.clear();
-            self.stats.push(Entry::Info(text.clone()));
+            self.stats.push(Entry::Stats(text.clone()));
             self.stats_text = Some(text);
         }
     }
