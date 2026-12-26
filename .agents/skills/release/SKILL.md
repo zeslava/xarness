@@ -52,7 +52,27 @@ A request only to prepare a release or edit this skill does not authorize public
 
 5. Verify publication.
 
-   The tag triggers `.github/workflows/release.yml` (3 targets, about 5 minutes). Find the run matching the pushed tag and release commit, rather than taking the newest run blindly. Watch it in the background and report progress during the wait.
+   The tag triggers `.github/workflows/release.yml` (3 targets, about 5 minutes). Run the lookup and watch in a background job. Set `tag` to the pushed version in the example below. Look up the tag's commit so the watch still follows the right run if HEAD changes.
+
+   ```sh
+   tag=vX.Y.Z
+   release_sha=$(git rev-parse --verify "$tag^{commit}") || exit
+   attempts=0
+   while [ "$attempts" -lt 60 ]; do
+       run_id=$(gh run list --workflow release.yml --event push --commit "$release_sha" \
+           --json databaseId,headBranch \
+           --jq "first(.[] | select(.headBranch == \"$tag\") | .databaseId) // empty") || exit
+       if [ -n "$run_id" ]; then
+           printf 'Watching release run %s\n' "$run_id"
+           gh run watch "$run_id" --exit-status
+           exit $?
+       fi
+       attempts=$((attempts + 1))
+       sleep 10
+   done
+   printf 'No release run found for %s (%s)\n' "$tag" "$release_sha" >&2
+   exit 1
+   ```
 
    On success, use `gh release view vX.Y.Z --json url,assets` and verify 6 assets. On failure inspect `gh run view <id> --log-failed` and report the failed step, distinguishing a successful push from a failed publication.
 
