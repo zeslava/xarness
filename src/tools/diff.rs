@@ -136,7 +136,7 @@ impl Tool for Diff {
                 "type":"object",
                 "properties":{
                     "path":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"minItems":1}],"description":"File or files. A path may leave the working directory; it is diffed inside the Git repository that contains it."},
-                    "mode":{"type":"string","enum":["auto","patch","signatures"],"description":"patch requests full changes. Oversized batches index large files. signatures lists affected declarations across the working directory or selected files."},
+                    "mode":{"type":"string","enum":["auto","patch","signatures"],"description":"patch requires path and requests full changes. Oversized batches index large files. signatures lists affected declarations across the working directory or selected files."},
                     "context":{"type":"integer","minimum":0,"maximum":50,"description":"Force patch with this many context lines (default 1, 0 for changes only)"},
                     "symbol":{"type":"string","description":"Matching hunks for a definition in one file"},
                     "hunk":{"anyOf":[{"type":"integer","minimum":1},{"type":"array","items":{"type":"integer","minimum":1},"minItems":1}],"description":"One or more 1-based hunk numbers in one file"}
