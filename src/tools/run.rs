@@ -26,6 +26,8 @@ struct Args {
     command: String,
     #[serde(default)]
     background: bool,
+    #[serde(default)]
+    pipefail: bool,
 }
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -40,12 +42,13 @@ impl Tool for RunCommand {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "run".into(),
-            description: "Run a shell command in the working directory (120s timeout). For viewing files or line ranges, use read when available. Run each build, test or lint check directly in its own call (e.g. `cargo check`). Pipes to grep, head or tail and trailing commands can hide a failure because sh reports the last command’s status. Output is already limited. Returns up to 60 error lines on failure, up to 16 KB on success; longer output is condensed and saved to the named file. Use `background` for servers, watchers or long commands: returns immediately and reports on exit.".into(),
+            description: "Run a shell command in the working directory (120s timeout). Use read for file contents. Run builds, tests and linters directly in separate calls. If a check needs a pipeline, set pipefail and make that pipeline the last command. Long output is condensed and saved to a named file. Background commands return a job ID and report on exit.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Passed to `sh -c`" },
-                    "background": { "type": "boolean", "description": "Start without waiting and return a job id" }
+                    "command": { "type": "string", "description": "Passed to sh, or Bash with pipefail" },
+                    "background": { "type": "boolean", "description": "Start without waiting and return a job id" },
+                    "pipefail": { "type": "boolean", "description": "Use Bash so an earlier failure in a pipeline affects its exit status" }
                 },
                 "required": ["command"]
             }),
@@ -66,12 +69,12 @@ impl Tool for RunCommand {
         async move {
             let a: Args = super::parse(args)?;
             if a.background {
-                let id = jobs.start(&a.command, &root)?;
+                let id = jobs.start(&a.command, &root, a.pipefail)?;
                 return Ok(format!(
                     "started job #{id}. Its result arrives as a new message when it exits. Do not wait or poll for it: continue with work that does not depend on it, or end your turn now."
                 ));
             }
-            foreground(&a.command, root, TIMEOUT).await
+            foreground(&a.command, root, TIMEOUT, a.pipefail).await
         }
         .boxed()
     }
@@ -93,11 +96,16 @@ impl Drop for Foreground {
     }
 }
 
-async fn foreground(command: &str, root: PathBuf, timeout: Duration) -> Result<String> {
-    let child = tokio::process::Command::from(shell(command, &root))
+async fn foreground(
+    command: &str,
+    root: PathBuf,
+    timeout: Duration,
+    pipefail: bool,
+) -> Result<String> {
+    let child = tokio::process::Command::from(shell(command, &root, pipefail))
         .kill_on_drop(true)
         .spawn()
-        .context("spawning sh")?;
+        .with_context(|| format!("spawning {}", shell_name(pipefail)))?;
     let mut process = Foreground {
         group: child.id(),
         child,
@@ -151,8 +159,15 @@ async fn foreground(command: &str, root: PathBuf, timeout: Duration) -> Result<S
     .await?
 }
 
-pub(super) fn shell(command: &str, root: &Path) -> Command {
-    let mut cmd = Command::new("sh");
+pub(super) fn shell_name(pipefail: bool) -> &'static str {
+    if pipefail { "bash" } else { "sh" }
+}
+
+pub(super) fn shell(command: &str, root: &Path, pipefail: bool) -> Command {
+    let mut cmd = Command::new(shell_name(pipefail));
+    if pipefail {
+        cmd.env_remove("BASH_ENV").args(["-o", "pipefail"]);
+    }
     cmd.arg("-c")
         // Merged in the shell so stdout and stderr keep their relative order.
         .arg(format!("exec 2>&1\n{command}"))
@@ -273,7 +288,7 @@ mod tests {
     async fn cancelling_foreground_yields_and_stops_descendants_but_keeps_background_jobs() {
         let root = temp_root("cancel");
         let jobs = Arc::new(Jobs::default());
-        jobs.start("sleep 0.3; printf survived > background", &root)
+        jobs.start("sleep 0.3; printf survived > background", &root, false)
             .unwrap();
         let tool = RunCommand {
             jobs: Arc::clone(&jobs),
@@ -324,6 +339,7 @@ mod tests {
                 "sleep 30 & printf partial",
                 root.clone(),
                 Duration::from_millis(80),
+                false,
             ),
         )
         .await
@@ -337,15 +353,30 @@ mod tests {
     #[tokio::test]
     async fn async_command_preserves_exit_status_and_merged_output() {
         let root = temp_root("output");
-        let output = foreground("printf one; printf two >&2", root.clone(), TIMEOUT)
+        let output = foreground("printf one; printf two >&2", root.clone(), TIMEOUT, false)
             .await
             .unwrap();
         assert_eq!(output, "ok\nonetwo\n");
-        let error = foreground("printf failure >&2; exit 7", root.clone(), TIMEOUT)
+        let error = foreground("printf failure >&2; exit 7", root.clone(), TIMEOUT, false)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "exit 7\nfailure\n");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pipefail_reports_an_upstream_error_through_run() {
+        let tool = RunCommand {
+            jobs: Arc::new(Jobs::default()),
+        };
+        let mut args = json!({"command": "(printf failure; exit 7) | cat"});
+        let root = Path::new(".");
+        assert_eq!(tool.run(args.clone(), root).await.unwrap(), "ok\nfailure\n");
+        args["pipefail"] = json!(true);
+        assert_eq!(
+            tool.run(args, root).await.unwrap_err().to_string(),
+            "exit 7\nfailure\n"
+        );
     }
 
     #[test]
@@ -355,6 +386,7 @@ mod tests {
              if (exec 3<>/dev/tty) 2>/dev/null; then exit 12; fi\n\
              printf 'stdout\\n'; printf 'stderr\\n' >&2",
             Path::new("."),
+            false,
         )
         .output()
         .unwrap();
@@ -365,7 +397,7 @@ mod tests {
 
     #[test]
     fn command_session_and_descendants_are_isolated_and_killed_together() {
-        let mut child = shell("sleep 30 & printf ready; wait", Path::new("."))
+        let mut child = shell("sleep 30 & printf ready; wait", Path::new("."), false)
             .spawn()
             .unwrap();
         let mut stdout = child.stdout.take().unwrap();

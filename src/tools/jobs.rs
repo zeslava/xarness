@@ -95,8 +95,10 @@ impl Jobs {
     }
 
     /// Returns the 1-based job id.
-    pub fn start(self: &Arc<Self>, command: &str, root: &Path) -> Result<usize> {
-        let mut child = run::shell(command, root).spawn().context("spawning sh")?;
+    pub fn start(self: &Arc<Self>, command: &str, root: &Path, pipefail: bool) -> Result<usize> {
+        let mut child = run::shell(command, root, pipefail)
+            .spawn()
+            .with_context(|| format!("spawning {}", run::shell_name(pipefail)))?;
         let stdout = child.stdout.take().context("no stdout")?;
         let (output, _) = run::collect(stdout, OUTPUT_CAP);
         let id = {
