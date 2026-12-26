@@ -40,7 +40,7 @@ impl Tool for RunCommand {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "run".into(),
-            description: "Run a shell command in the working directory (120s timeout). For viewing files or line ranges, use read when available. Verify edits with the project's build/test/lint commands. Returns up to 60 error lines on failure, up to 16 KB on success; longer output is condensed and saved to the named file. Use `background` for servers, watchers or long commands: returns immediately and reports on exit.".into(),
+            description: "Run a shell command in the working directory (120s timeout). For viewing files or line ranges, use read when available. Run each build, test or lint check directly in its own call (e.g. `cargo check`). Pipes to grep, head or tail and trailing commands can hide a failure because sh reports the last command’s status. Output is already limited. Returns up to 60 error lines on failure, up to 16 KB on success; longer output is condensed and saved to the named file. Use `background` for servers, watchers or long commands: returns immediately and reports on exit.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

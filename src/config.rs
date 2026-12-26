@@ -27,6 +27,10 @@ pub struct Config {
     /// Fraction of the context window (e.g. `0.8`) at which history is compacted after a turn;
     /// absent = off.
     pub auto_compact: Option<f32>,
+    /// Saved sessions untouched for more than this many days are deleted at startup;
+    /// absent or `null` default to 30 days, `0` deletes everything.
+    #[serde(default = "session_max_age_days", deserialize_with = "session_age")]
+    pub session_max_age_days: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,6 +361,18 @@ pub struct AgentConfig {
 
 fn enabled() -> bool {
     true
+}
+
+fn session_max_age_days() -> u64 {
+    30
+}
+
+/// Accepts an explicit `null` as "not set", so the default also covers it.
+fn session_age<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or_else(session_max_age_days))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -881,5 +897,20 @@ mod tests {
         let toml: LspServerConfig =
             toml::from_str("command = 'gopls'\nfiletypes = { go = 'go' }").unwrap();
         assert!(toml.enabled);
+    }
+
+    #[test]
+    fn session_cleanup_defaults_to_thirty_days_and_null_counts_as_absent() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.session_max_age_days, 30);
+        let config: Config = serde_json::from_str(r#"{"session_max_age_days": 7}"#).unwrap();
+        assert_eq!(config.session_max_age_days, 7);
+        let config: Config = serde_json::from_str(r#"{"session_max_age_days": 0}"#).unwrap();
+        assert_eq!(config.session_max_age_days, 0);
+        // An explicit null is the same as leaving the field out.
+        let config: Config = serde_json::from_str(r#"{"session_max_age_days": null}"#).unwrap();
+        assert_eq!(config.session_max_age_days, 30);
+        let toml: Config = toml::from_str("session_max_age_days = 14").unwrap();
+        assert_eq!(toml.session_max_age_days, 14);
     }
 }

@@ -526,7 +526,7 @@ fn approval_lines(a: &Approval, width: usize, cap: usize, accent: Color) -> Vec<
     let preview: Vec<(Style, String)> = approval_preview(&a.name, &a.arguments)
         .iter()
         .flat_map(|l| {
-            let style = if matches!(a.name.as_str(), "edit_file" | "replace_string") {
+            let style = if is_edit(&a.name) {
                 l.chars().next().map_or(dim, diff_style)
             } else {
                 dim
@@ -585,7 +585,7 @@ fn approval_preview(name: &str, arguments: &str) -> Vec<String> {
     let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
     match name {
         "run" if str_arg("command").is_some() => lines(str_arg("command").unwrap_or_default()),
-        "edit_file" | "replace_string" if str_arg("old_string").is_some() => line_diff(
+        _ if is_edit(name) && str_arg("old_string").is_some() => line_diff(
             str_arg("old_string").unwrap_or_default(),
             str_arg("new_string").unwrap_or_default(),
         )
@@ -801,7 +801,7 @@ pub(super) fn log_text(log: &[Entry], width: u16) -> Text<'static> {
                     Style::new().dim(),
                 ));
                 lines.push(Line::from(spans));
-                if agent.is_none() && matches!(name.as_str(), "edit_file" | "replace_string") {
+                if agent.is_none() && is_edit(name) {
                     lines.extend(edit_diff_lines(arguments));
                 }
             }
@@ -844,6 +844,19 @@ pub(super) fn log_text(log: &[Entry], width: u16) -> Text<'static> {
         lines.push(Line::default());
     }
     Text::from(lines)
+}
+
+fn is_edit(name: &str) -> bool {
+    matches!(
+        name,
+        "edit_file"
+            | "insert_after"
+            | "replace_string"
+            | "insert"
+            | "delete_lines"
+            | "replace_symbol"
+            | "replace"
+    )
 }
 
 fn edit_diff_lines(arguments: &str) -> Vec<Line<'static>> {
@@ -943,7 +956,8 @@ fn tool_summary(name: &str, arguments: &str) -> String {
             }
             label
         }
-        ("read", _) if v.get("symbol").is_some() => {
+        ("outline", Some(p)) => p.to_string(),
+        ("read" | "read_symbol", _) if v.get("symbol").is_some() => {
             let names = argument_value(&v["symbol"]);
             path.map_or_else(|| names.clone(), |p| format!("{names} in {p}"))
         }
@@ -996,8 +1010,17 @@ fn tool_summary(name: &str, arguments: &str) -> String {
             Some(c) => format!("{p} ({} lines)", c.lines().count()),
             None => p.to_string(),
         },
-        ("edit_file" | "replace_string", Some(p)) => {
-            if let (Some(start), Some(end)) = (v["start_line"].as_u64(), v["end_line"].as_u64()) {
+        (_, Some(p)) if is_edit(name) => {
+            if let Some(line) = v["line"].as_u64() {
+                match str_arg("position") {
+                    Some(position) => format!("{p}:{line} ({position})"),
+                    None => format!("{p}:{line}"),
+                }
+            } else if let Some(symbol) = str_arg("symbol") {
+                format!("{p} [{symbol}]")
+            } else if let (Some(start), Some(end)) =
+                (v["start_line"].as_u64(), v["end_line"].as_u64())
+            {
                 format!("{p}:{start}-{end}")
             } else if v.get("replace_all").and_then(|x| x.as_bool()) == Some(true) {
                 format!("{p} (replace all)")
@@ -1103,8 +1126,8 @@ mod edit_tests {
     fn approval_shows_substring_diff_and_replacement_scope() {
         let args =
             r#"{"path":"a.txt","old_string":"before","new_string":"after","replace_all":true}"#;
-        assert_eq!(tool_summary("replace_string", args), "a.txt (replace all)");
-        for name in ["edit_file", "replace_string"] {
+        assert_eq!(tool_summary("replace", args), "a.txt (replace all)");
+        for name in ["edit_file", "replace"] {
             assert_eq!(approval_preview(name, args), ["- before", "+ after"]);
         }
     }

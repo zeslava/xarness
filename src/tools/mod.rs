@@ -1,3 +1,4 @@
+mod dependency;
 mod diff;
 mod edit;
 mod grep;
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
@@ -33,21 +34,25 @@ pub(crate) const MIN_TOOL_OUTPUT: usize = 4_000;
 pub(crate) const MAX_TOOL_OUTPUT: usize = 16_000;
 
 /// Tools whose `path` may leave the working directory after approval.
-const PATH_TOOLS: [&str; 11] = [
+const PATH_TOOLS: [&str; 14] = [
     "diff",
     "read",
     "read_file",
     "read_symbol",
+    "outline",
     "list_dir",
     "grep",
     "write_file",
-    "edit_file",
-    "replace_string",
+    "delete_lines",
+    "insert",
+    "replace_symbol",
+    "replace",
     "find_usages",
     "goto_definition",
 ];
 
 pub struct ToolRegistry {
+    dependencies: dependency::Cache,
     root: PathBuf,
     tools: Vec<Arc<dyn Tool>>,
     diff: Option<Arc<dyn Tool>>,
@@ -64,11 +69,14 @@ impl ToolRegistry {
             Arc::new(read::Read),
             Arc::new(read::ReadFile),
             Arc::new(symbol::ReadSymbol),
+            Arc::new(read::Outline),
             Arc::new(ls::ListDir),
             Arc::new(grep::Grep),
             Arc::new(write::WriteFile),
-            Arc::new(edit::EditFile),
-            Arc::new(edit::ReplaceString),
+            Arc::new(edit::Structured::Delete),
+            Arc::new(edit::Structured::Insert),
+            Arc::new(edit::Structured::Symbol),
+            Arc::new(edit::Replace),
             Arc::new(run::RunCommand {
                 jobs: Arc::clone(&jobs),
             }),
@@ -81,6 +89,7 @@ impl ToolRegistry {
             tools.push(Arc::new(skill::SkillTool { skills }));
         }
         Self {
+            dependencies: dependency::Cache::default(),
             diff: diff::for_root(&root),
             root,
             tools,
@@ -123,6 +132,7 @@ impl ToolRegistry {
     /// connected later are not added to it, which is fine for a registry that lives one call.
     pub fn rooted(&self, root: PathBuf) -> Self {
         Self {
+            dependencies: dependency::Cache::default(),
             diff: if root == self.root {
                 self.diff.clone()
             } else {
@@ -183,7 +193,7 @@ impl ToolRegistry {
             .filter(|t| t.mcp_address().is_none())
             .map(|t| t.spec())
             // Legacy allowlists retain only the capabilities they originally granted.
-            .filter(|t| allow.is_some() || !matches!(t.name.as_str(), "read_file" | "read_symbol"))
+            .filter(|t| allow.is_some() || t.name != "read_file")
             .collect();
         specs.extend(self.mcp_spec(access, allow));
         specs
@@ -218,7 +228,9 @@ impl ToolRegistry {
                     .map_or_else(|| std::slice::from_ref(&args["path"]), Vec::as_slice)
                     .iter()
                     .filter_map(Value::as_str)
-                    .any(|p| !lexical(&self.root, p).starts_with(&self.root)))
+                    .any(|p| {
+                        dependency::is_virtual(p) || !lexical(&self.root, p).starts_with(&self.root)
+                    }))
     }
 
     #[cfg(test)]
@@ -256,21 +268,53 @@ impl ToolRegistry {
             }
             _ => anyhow!("unknown tool `{name}`"),
         })?;
-        let args: Value = if arguments.trim().is_empty() {
+        let mut args: Value = if arguments.trim().is_empty() {
             Value::Object(Default::default())
         } else {
             serde_json::from_str(&arguments).map_err(|e| anyhow!("invalid arguments: {e}"))?
         };
+        if PATH_TOOLS.contains(&name) {
+            if let Some(path) = args["path"].as_str().filter(|p| dependency::is_virtual(p)) {
+                anyhow::ensure!(
+                    matches!(
+                        name,
+                        "read" | "read_file" | "read_symbol" | "outline" | "grep" | "list_dir"
+                    ),
+                    "dependency paths are for reading and searching only"
+                );
+                let file = self.dependencies.resolve(&self.root, path).await?;
+                if name == "outline" && file.is_dir() {
+                    return dependency::outline(&file, path);
+                }
+                args["path"] = Value::String(
+                    file.to_str()
+                        .context("non-UTF-8 dependency path")?
+                        .to_owned(),
+                );
+            } else if args["path"].as_array().is_some_and(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .any(dependency::is_virtual)
+            }) {
+                anyhow::bail!("dependency paths require a single path");
+            }
+        }
         if name == "diff" {
             return diff::run_with_budget(args, &self.root, cap).await;
         }
-        if name == "edit_file" {
+        let structured = edit::Structured::named(name);
+        if structured.is_some() || name == "replace" {
             let can_read = allow.is_none_or(|names| {
                 names
                     .iter()
                     .any(|n| matches!(n.as_str(), "read" | "read_file"))
             });
-            return edit::EditFile.call(args, &self.root, history, can_read.then_some(cap));
+            let preview = can_read.then_some(cap);
+            return if let Some(kind) = structured {
+                kind.call(args, &self.root, history, preview)
+            } else {
+                edit::Replace.call(args, &self.root, preview)
+            };
         }
         tool.run(args, &self.root).await
     }
@@ -438,7 +482,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unified_read_is_public_and_legacy_allowlists_stay_restricted() {
+    async fn specialized_reads_are_public_and_legacy_allowlists_stay_restricted() {
         let root = crate::adapters::lsp::tests::Workspace::new();
         root.file("a.rs", "fn f() {}\n");
         let tools = ToolRegistry::new(root.0.clone(), Arc::new(Skills::default()));
@@ -450,8 +494,27 @@ mod tests {
                     .filter(|t| t.name.starts_with("read"))
                     .map(|t| t.name.as_str())
                     .collect::<Vec<_>>(),
-                ["read"]
+                ["read", "read_symbol"]
             );
+            let read = specs.iter().find(|s| s.name == "read").unwrap();
+            for key in ["outline", "symbol"] {
+                assert!(read.parameters["properties"].get(key).is_none());
+            }
+            for name in ["outline", "read_symbol"] {
+                assert!(specs.iter().any(|s| s.name == name));
+                assert!(tools.needs_approval(access, name, r#"{"path":"../a.rs"}"#));
+            }
+            let outline = tools
+                .run(access, None, "outline", r#"{"path":"a.rs"}"#)
+                .await
+                .unwrap();
+            assert!(outline.starts_with("[outline of "));
+            assert!(outline.contains("read_symbol("));
+            let source = tools
+                .run(access, None, "read_symbol", r#"{"symbol":["f"]}"#)
+                .await
+                .unwrap();
+            assert!(source.contains("fn f() {}"));
             assert!(!tools.needs_approval(access, "read", r#"{"symbol":"f"}"#));
             assert!(tools.needs_approval(access, "read", r#"{"path":"../src","symbol":"f"}"#));
             assert!(
@@ -506,7 +569,13 @@ mod tests {
                     "{name}: {path}"
                 );
             }
-            for name in ["write_file", "edit_file", "replace_string"] {
+            for name in [
+                "write_file",
+                "delete_lines",
+                "insert",
+                "replace_symbol",
+                "replace",
+            ] {
                 assert!(tools.needs_approval(Access::Plan, name, &args));
             }
         }
@@ -518,14 +587,14 @@ mod tests {
         let original = format!("secret\n{}\nend\n", "🦀".repeat(MIN_TOOL_OUTPUT));
         let file = dir.file("a.txt", &original);
         let tools = ToolRegistry::new(dir.0.clone(), Arc::new(Skills::default()));
-        let args = r#"{"path":"a.txt","start_line":1,"end_line":3,"new_string":"changed"}"#;
+        let args = r#"{"path":"a.txt","start_line":1,"end_line":3}"#;
         for allowed in ["read_symbol", "read", "read_file"] {
-            let allow = ["edit_file".to_owned(), allowed.to_owned()];
+            let allow = ["delete_lines".to_owned(), allowed.to_owned()];
             let err = tools
                 .run_with_history(
                     Access::Full,
                     Some(&allow),
-                    "edit_file",
+                    "delete_lines",
                     args,
                     &[],
                     MIN_TOOL_OUTPUT,
@@ -548,11 +617,11 @@ mod tests {
         let dir = crate::adapters::lsp::tests::Workspace::new();
         let file = dir.file("a.txt", "before");
         let tools = ToolRegistry::new(dir.0.clone(), Arc::new(Skills::default()));
-        let range = r#"{"path":"a.txt","start_line":1,"end_line":1,"new_string":"after"}"#;
+        let range = r#"{"path":"a.txt","start_line":1,"end_line":1}"#;
         let replace = r#"{"path":"a.txt","old_string":"before","new_string":"after"}"#;
         for (name, other, args) in [
-            ("edit_file", "replace_string", replace),
-            ("replace_string", "edit_file", range),
+            ("delete_lines", "replace", replace),
+            ("replace", "delete_lines", range),
         ] {
             let allow = [name.to_string()];
             for access in [Access::Full, Access::Plan] {
@@ -612,17 +681,17 @@ mod tests {
         ] {
             let args =
                 json!({"path": path, "old_string": "updated", "new_string": "edited"}).to_string();
-            assert!(tools.needs_approval(Access::Full, "replace_string", &args));
+            assert!(tools.needs_approval(Access::Full, "replace", &args));
             assert!(
                 tools
-                    .run(Access::ReadOnly, None, "replace_string", &args)
+                    .run(Access::ReadOnly, None, "replace", &args)
                     .await
                     .is_err()
             );
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated");
 
             tools
-                .run(Access::Full, None, "replace_string", &args)
+                .run(Access::Full, None, "replace", &args)
                 .await
                 .unwrap();
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "edited");

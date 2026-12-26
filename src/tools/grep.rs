@@ -39,6 +39,9 @@ enum Mode {
 
 const MAX_MATCHES: usize = 50;
 const MAX_LINE_CHARS: usize = 200;
+// Let a few long hits through without multiplying the budget of a broad search.
+const EXTRA_HIT_CHARS: usize = 4096;
+const MAX_HIT_CHARS: usize = 1024;
 /// Outside the working directory (e.g. `~/.cargo`) a broad path can mean walking a huge tree.
 const MAX_FILES_OUTSIDE: usize = 2000;
 
@@ -46,7 +49,7 @@ impl Tool for Grep {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "grep".into(),
-            description: "Regex search respecting .gitignore. Use mode=files when only paths are needed, count for matching-line counts per file, content for source lines. Filter with path/glob. Up to 50 entries; content lines cut at 200 chars. Prefer find_usages for semantic references.".into(),
+            description: "Regex search respecting .gitignore. Use mode=files when only paths are needed, count for matching-line counts per file, content for source lines. Filter with path/glob. Up to 50 entries; long hits may be clipped around the first match (…). Prefer find_usages for semantic references.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -88,6 +91,7 @@ impl Grep {
             anyhow::bail!("path `{path}` does not exist");
         }
         let mut out = String::new();
+        let mut extra = EXTRA_HIT_CHARS;
         let mut count = 0;
         let mut files = 0;
         let outside = !base.starts_with(root);
@@ -142,10 +146,10 @@ impl Grep {
             }
             let mut shown = Vec::new();
             for (i, line) in text.lines().enumerate() {
-                if re.is_match(line) {
+                if let Some(hit) = re.find(line) {
                     count += 1;
                     if count <= MAX_MATCHES {
-                        shown.push((i + 1, line));
+                        shown.push((i + 1, line, hit.range()));
                     }
                 }
             }
@@ -154,12 +158,12 @@ impl Grep {
             }
             // Parsed only for files with shown matches, so a broad search stays cheap.
             let defs = repomap::languages()
-                .for_path(&rel)
+                .for_source(&rel, &text)
                 .map(|c| repomap::defs(&mut TagsContext::new(), c, &text))
                 .unwrap_or_default();
             let mut lines = text.lines().enumerate().peekable();
             let mut last = 0;
-            for (n, line) in shown {
+            for (n, line, hit) in shown {
                 if a.context > 0 {
                     // Defer trailing context until the next hit so it is never printed twice.
                     while let Some(&(i, nearby)) = lines.peek() {
@@ -179,7 +183,7 @@ impl Grep {
                     lines.next();
                     last = n;
                 }
-                let _ = write!(out, "{rel}:{n}:{}", super::clip(line, MAX_LINE_CHARS));
+                let _ = write!(out, "{rel}:{n}:{}", hit_window(line, hit, &mut extra));
                 if let Some(d) = enclosing(&defs, n) {
                     let _ = write!(out, "  [in {}:{}-{}]", d.qualified_name, d.start, d.end);
                 }
@@ -216,6 +220,34 @@ impl Grep {
     }
 }
 
+fn hit_window<'a>(
+    line: &'a str,
+    hit: std::ops::Range<usize>,
+    extra: &mut usize,
+) -> std::borrow::Cow<'a, str> {
+    let limit = MAX_HIT_CHARS.min(MAX_LINE_CHARS + *extra);
+    let len = line.chars().take(limit + 1).count();
+    *extra -= len.min(limit).saturating_sub(MAX_LINE_CHARS);
+    if len <= limit {
+        return line.into();
+    }
+
+    // Scan only near the hit, even on a single minified line.
+    let room = limit - line[hit.clone()].chars().take(limit).count();
+    let right = line[hit.end..].chars().take(room / 2).count();
+    let start = line[..hit.start]
+        .char_indices()
+        .rev()
+        .nth(room - right)
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let window = super::clip(&line[start..], limit);
+    if start == 0 {
+        window
+    } else {
+        format!("…{window}").into()
+    }
+}
+
 /// The innermost definition around `line`, named the way `read` accepts it.
 fn enclosing(defs: &[Def], line: usize) -> Option<&Def> {
     defs.iter()
@@ -230,6 +262,43 @@ mod tests {
     fn file(root: &crate::adapters::lsp::tests::Workspace, path: &str, text: &str) {
         std::fs::create_dir_all(root.0.join(path).parent().unwrap()).unwrap();
         root.file(path, text);
+    }
+
+    #[test]
+    fn long_hits_share_extra_space_across_files() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        let line = format!("{}hit", "я".repeat(709));
+        file(&root, "a.txt", &format!("{line}\n").repeat(8));
+        file(&root, "b.txt", &line);
+        let out = Grep.call(json!({"pattern":"hit"}), &root.0).unwrap();
+        assert_eq!(out.matches(&line).count(), 8);
+        assert!(out.ends_with(&format!("b.txt:1:…{}hit\n", "я".repeat(197))));
+    }
+
+    #[test]
+    fn clipped_hits_center_on_first_match_and_use_space_at_edges() {
+        let re = Regex::new("命中").unwrap();
+        let render =
+            |line: &str| hit_window(line, re.find(line).unwrap().range(), &mut 0).into_owned();
+        let pad = "а".repeat(300);
+        assert_eq!(
+            render(&format!("命中{pad}")),
+            format!("命中{}…", "а".repeat(198))
+        );
+        assert_eq!(
+            render(&format!("{pad}命中{pad}命中")),
+            format!("…{0}命中{0}…", "а".repeat(99))
+        );
+        assert_eq!(
+            render(&format!("{pad}命中!")),
+            format!("…{}命中!", "а".repeat(197))
+        );
+        let long = Regex::new("а+").unwrap();
+        let line = format!("x{pad}");
+        assert_eq!(
+            hit_window(&line, long.find(&line).unwrap().range(), &mut 0),
+            format!("…{}…", "а".repeat(200))
+        );
     }
 
     #[test]

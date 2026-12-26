@@ -140,7 +140,13 @@ fn stats_line(line: &str) -> Line<'static> {
     if let Some(rest) = line.strip_prefix("context: ") {
         return context_line(rest);
     }
+    if line.starts_with("context of the last request (") {
+        return Line::styled(line.to_string(), LABEL);
+    }
     if let Some(rest) = line.strip_prefix("  ") {
+        if rest.starts_with("tool results (") || rest.starts_with("tool_args (") {
+            return Line::styled(rest.to_string(), Style::new().bold());
+        }
         return detail_line(rest);
     }
     match line.split_once(": ") {

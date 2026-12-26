@@ -500,6 +500,11 @@ impl App {
             quit: false,
         };
         app.build_map();
+        let root = app.tools.root().to_path_buf();
+        if let Err(e) = app.writer.clean(&root, app.config.session_max_age_days) {
+            app.log
+                .push(Entry::Error(format!("can't clean sessions: {e}")));
+        }
         app.refresh_sessions(false);
         if resume {
             app.resume_index(0);
@@ -569,6 +574,20 @@ impl App {
                     self.log.push(Entry::Info(msg));
                 }
             }
+            session::Event::Cleaned { result } => match result {
+                Ok((0, _)) => {}
+                Ok((removed, freed)) => {
+                    self.refresh_sessions(false);
+                    self.log.push(Entry::Info(format!(
+                        "cleaned {removed} session{} ({})",
+                        if removed == 1 { "" } else { "s" },
+                        metrics::k(freed as usize)
+                    )));
+                }
+                Err(e) => self
+                    .log
+                    .push(Entry::Error(format!("can't clean sessions: {e}"))),
+            },
         }
     }
 
@@ -1837,10 +1856,9 @@ impl App {
                     }
                     msg = format!("{ctx}\n{msg}");
                 }
-                self.sidebar.update_stats(msg.clone());
+                self.sidebar.update_stats(msg);
                 self.sidebar.open_stats();
                 self.selection = None;
-                self.log.push(Entry::Info(msg));
             }
             Command::Resume(Some(arg)) => {
                 let picked = arg.parse::<usize>().ok().and_then(|n| n.checked_sub(1));

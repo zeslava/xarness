@@ -17,8 +17,9 @@ pub struct ReadSymbol;
 
 #[derive(Deserialize)]
 struct Args {
-    path: String,
-    name: Option<Names>,
+    path: Option<String>,
+    #[serde(alias = "name")]
+    symbol: Option<Names>,
 }
 
 /// Small models send either a list, one comma- or space-separated string, or a list stringified
@@ -93,20 +94,18 @@ impl Tool for ReadSymbol {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_symbol".into(),
-            description: "Read definitions with docs, attributes, names and source locations. When definition source is needed, request the exact definition named in the task, even if absent from the partial repo map. Otherwise use names from the map. Qualify with an enclosing scope only when known; do not invent one. Avoid reading an entire enclosing definition unless needed. Batch related definitions in one call. Overlapping source is returned once. Without `name`: outline, or full source for files up to 150 lines. Directory paths require `name`.".into(),
+            description: "Read one or more definitions by name, including docs and line numbers."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File or directory path relative to the working directory" },
-                    "name": {
-                        "anyOf": [
-                            { "type": "string" },
-                            { "type": "array", "items": { "type": "string" } }
-                        ],
-                        "description": "Exact definition name or list of names. Scope-qualified names from the repo map are accepted; scope separators may be `.` or `::`. For Markdown, use the exact heading text (including spaces); pass an array for multiple headings."
-                    }
+                    "symbol": {
+                        "anyOf": [{"type":"string"}, {"type":"array","items":{"type":"string"},"minItems":1}],
+                        "description": "Exact name, Type::method, Markdown heading, or list"
+                    },
+                    "path": {"type":"string","description":"File or directory (default project root)"}
                 },
-                "required": ["path"]
+                "required": ["symbol"]
             }),
         }
     }
@@ -123,32 +122,32 @@ impl Tool for ReadSymbol {
 impl ReadSymbol {
     fn call(&self, args: Value, root: &Path) -> Result<String> {
         let a: Args = super::parse(args)?;
-        let path = super::resolve_path(root, &a.path)?;
-        if path.is_dir() {
-            let Some(names) = a.name else {
-                bail!(
-                    "{} is a directory; pass `name` to search it, or use list_dir",
-                    a.path
-                );
-            };
-            return search_dir(&path, root, &names, &a.path);
+        if let Some(names) = a.symbol {
+            return lookup(root, a.path.as_deref().unwrap_or("."), &names);
         }
-        let Some(config) = repomap::languages().for_path(&a.path) else {
-            bail!("unsupported language for {}; use read_file", a.path);
-        };
-        let src = std::fs::read_to_string(&path).with_context(|| format!("reading {}", a.path))?;
-        let defs = repomap::defs(&mut TagsContext::new(), config, &src);
-        match a.name {
-            // An outline of a small file is about as long as the file and costs another round trip.
-            None if src.lines().count() <= SMALL_FILE_LINES => Ok(numbered(&src)),
-            None => Ok(outline(&defs)),
-            Some(names) => source(&src, &defs, &names.for_path(&a.path), &a.path),
+        // Older read_symbol calls with only a file path requested a preview.
+        let path = a.path.context("provide symbol")?;
+        let file = super::resolve_path(root, &path)?;
+        if file.is_dir() {
+            bail!("provide symbol to search a directory");
         }
+        let config = repomap::languages()
+            .for_path(&path)
+            .context("unsupported language for preview")?;
+        let src = std::fs::read_to_string(file).with_context(|| format!("reading {path}"))?;
+        if src.lines().count() <= SMALL_FILE_LINES {
+            return Ok(numbered(&src));
+        }
+        Ok(outline(&repomap::defs(
+            &mut TagsContext::new(),
+            config,
+            &src,
+        )))
     }
 }
 
 pub(super) fn file_outline(path: &str, text: &str) -> Option<String> {
-    let config = repomap::languages().for_path(path)?;
+    let config = repomap::languages().for_source(path, text)?;
     let defs = repomap::defs(&mut TagsContext::new(), config, text);
     let example = defs
         .iter()
@@ -157,7 +156,7 @@ pub(super) fn file_outline(path: &str, text: &str) -> Option<String> {
     let path = json!(path);
     let name = json!(example.qualified_name);
     Some(format!(
-        "[outline of {path}, {} lines] For a definition use e.g. read(path={path}, symbol={name}). For lines use read(path={path}, offset=1) with optional limit.\n{}",
+        "[outline of {path}, {} lines] For a definition use e.g. read_symbol(path={path}, symbol={name}). For lines use read(path={path}, offset=1) with optional limit.\n{}",
         text.lines().count(),
         outline(&defs)
     ))
@@ -171,10 +170,10 @@ pub(super) fn lookup(root: &Path, path: &str, names: &Names) -> Result<String> {
     if file.is_dir() {
         return search_dir(&file, root, names, path);
     }
-    let Some(config) = repomap::languages().for_path(path) else {
+    let text = std::fs::read_to_string(file).with_context(|| format!("reading {path}"))?;
+    let Some(config) = repomap::languages().for_source(path, &text) else {
         bail!("unsupported language for {path}; use grep or read with offset");
     };
-    let text = std::fs::read_to_string(file).with_context(|| format!("reading {path}"))?;
     let defs = repomap::defs(&mut TagsContext::new(), config, &text);
     let mut results = Matches::default();
     results.add(path.to_owned(), text, defs, names.for_path(path));
@@ -316,7 +315,7 @@ pub(super) fn signature(d: &Def) -> String {
     text
 }
 
-fn outline(defs: &[Def]) -> String {
+pub(super) fn outline(defs: &[Def]) -> String {
     if defs.is_empty() {
         return "(no definitions)".into();
     }
@@ -326,6 +325,40 @@ fn outline(defs: &[Def]) -> String {
             format!("{indent}{}-{} {}\n", d.start, d.end, signature(d))
         })
         .collect()
+}
+
+fn source_range(path: &str, lines: &[&str], d: &Def) -> (usize, usize) {
+    let hash_comments = matches!(
+        Path::new(path).extension().and_then(|e| e.to_str()),
+        Some("py" | "pyi" | "sh" | "bash")
+    );
+    let mut start = d.start;
+    while !is_markdown(path) && start > 1 && is_preamble(lines[start - 2], hash_comments) {
+        start -= 1;
+    }
+    (start, d.end)
+}
+
+pub(super) fn replacement_range(path: &str, src: &str, name: &str) -> Result<(usize, usize)> {
+    let config = repomap::languages()
+        .for_path(path)
+        .context("unsupported language; use replace")?;
+    let defs = repomap::navigation_defs(&mut TagsContext::new(), config, src);
+    let mut found = defs.iter().filter(|d| d.qualified_name == name);
+    let d = found
+        .next()
+        .context("definition not found; read the symbol again")?;
+    if found.next().is_some() {
+        bail!("ambiguous definition; use replace with unique context");
+    }
+    if let Some(bytes) = &d.node_bytes {
+        let before = src[..bytes.start].rsplit('\n').next().unwrap_or("").trim();
+        let after = src[bytes.end..].split('\n').next().unwrap_or("").trim();
+        if !before.is_empty() || !after.is_empty() {
+            bail!("definition shares a line with other text; use replace");
+        }
+    }
+    Ok(source_range(path, &src.lines().collect::<Vec<_>>(), d))
 }
 
 fn source(src: &str, defs: &[Def], queries: &[&str], path: &str) -> Result<String> {
@@ -363,19 +396,9 @@ fn source(src: &str, defs: &[Def], queries: &[&str], path: &str) -> Result<Strin
     }
 
     let lines: Vec<&str> = src.lines().collect();
-    let hash_comments = matches!(
-        Path::new(path).extension().and_then(|e| e.to_str()),
-        Some("py" | "pyi" | "sh" | "bash")
-    );
     let mut ranges: Vec<_> = found
         .iter()
-        .map(|d| {
-            let mut start = d.start;
-            while !is_markdown(path) && start > 1 && is_preamble(lines[start - 2], hash_comments) {
-                start -= 1;
-            }
-            (start, d.end)
-        })
+        .map(|d| source_range(path, &lines, d))
         .collect();
     ranges.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();
@@ -412,7 +435,7 @@ fn source(src: &str, defs: &[Def], queries: &[&str], path: &str) -> Result<Strin
     Ok(out)
 }
 
-fn is_markdown(path: &str) -> bool {
+pub(super) fn is_markdown(path: &str) -> bool {
     matches!(
         Path::new(path).extension().and_then(|e| e.to_str()),
         Some("md" | "markdown")

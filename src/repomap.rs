@@ -32,6 +32,7 @@ pub(crate) struct Def {
     pub line: usize,
     /// Exact name offset in UTF-8 bytes, for semantic navigation.
     pub name_byte: usize,
+    pub node_bytes: Option<Range<usize>>,
     pub start: usize,
     pub end: usize,
     pub name: String,
@@ -392,6 +393,7 @@ fn markdown_defs(config: &TagsConfiguration, src: &str) -> Vec<Def> {
             .into_owned();
         let def = Def {
             line: heading.start_position().row + 1,
+            node_bytes: None,
             name_byte: content.start_byte() + src[content.byte_range()].len()
                 - src[content.byte_range()].trim_start().len(),
             start: heading.start_position().row + 1,
@@ -470,6 +472,10 @@ fn svelte_tags(
                 def.start += body.start_position().row;
                 def.end += body.start_position().row;
                 def.name_byte += body.start_byte();
+                if let Some(bytes) = &mut def.node_bytes {
+                    bytes.start += body.start_byte();
+                    bytes.end += body.start_byte();
+                }
             }
             defs.extend(script_defs);
             refs.extend(script_refs);
@@ -570,6 +576,7 @@ fn code_tags(
             .map(|ty| ty.trim_start_matches('*').split('[').next().unwrap_or(ty));
         let def = Def {
             line: tag.span.start.row + 1,
+            node_bytes: Some(tag.range.clone()),
             name_byte: tag.name_range.start,
             start: line_of(tag.range.start),
             end: line_of(tag.range.end.saturating_sub(1)),
@@ -710,6 +717,21 @@ impl Languages {
             svelte: config(tree_sitter_svelte_ng::LANGUAGE.into(), SVELTE_QUERY),
             markdown: config(tree_sitter_md::LANGUAGE.into(), MARKDOWN_QUERY),
         }
+    }
+
+    pub(crate) fn for_source(&self, path: &str, text: &str) -> Option<&TagsConfiguration> {
+        self.for_path(path).or_else(|| {
+            let shebang = text.lines().next()?.strip_prefix("#!")?;
+            for word in shebang.split_whitespace() {
+                match word.rsplit('/').next()? {
+                    "sh" | "bash" | "dash" => return self.bash.as_ref(),
+                    "python" | "python3" => return self.python.as_ref(),
+                    "node" | "nodejs" => return self.js.as_ref(),
+                    _ => {}
+                }
+            }
+            None
+        })
     }
 
     pub(crate) fn for_path(&self, path: &str) -> Option<&TagsConfiguration> {

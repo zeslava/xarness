@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +16,7 @@ use tokio::task::AbortHandle;
 
 use crate::config::{ModelConfig, merge};
 use crate::domain::message::{Access, Message, ToolCall};
-use crate::domain::ports::{ChatRequest, ContextOverflow, LlmEvent, LlmProvider};
+use crate::domain::ports::{ChatRequest, ContextOverflow, LlmEvent, LlmProvider, ToolSpec};
 use crate::metrics;
 use crate::subagents::{self, Subagent, Subagents};
 use crate::tools::{self, MAX_TOOL_OUTPUT, MIN_TOOL_OUTPUT, SKILL_TOOL, ToolRegistry};
@@ -432,49 +432,10 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
         if r.sub.is_none() {
             tools.extend(r.agents.spec());
         }
-        let system_tokens = estimate_tokens(&system);
-        let fixed = system_tokens
-            + tools
-                .iter()
-                .map(|t| {
-                    estimate_tokens(&t.name)
-                        + estimate_tokens(&t.description)
-                        + estimate_tokens(&t.parameters.to_string())
-                })
-                .sum::<usize>();
+        let (internal_specs, mcp_specs) = spec_split(&tools);
         let reserve = r.model.max_tokens.unwrap_or(DEFAULT_OUTPUT_RESERVE);
-        let history = r.history.clone();
-        let mut estimated = fixed + history.iter().map(message_tokens).sum::<usize>();
-        let part = |s: Option<&str>| s.map_or(0, estimate_tokens);
-        let parts = [
-            ("agents_md", part(r.instructions.as_deref())),
-            ("skills", part(r.skills.as_deref())),
-            ("repomap", part(r.repo_map.as_deref())),
-        ];
-        let base = estimate_tokens(&system).saturating_sub(parts.iter().map(|p| p.1).sum());
-        let mut stats = metrics::Request {
-            context_window,
-            window_source: window_origin.clone(),
-            output_reserve: reserve,
-            max_tokens: r.model.max_tokens,
-            estimate_scale: scale,
-            messages: history.len() + 1,
-            estimated,
-            context: breakdown(
-                &[
-                    &parts[..],
-                    &[
-                        ("system", base),
-                        ("tool_specs", fixed - estimate_tokens(&system)),
-                    ],
-                ]
-                .concat(),
-                &history,
-            ),
-            ..metrics::Request::new()
-        };
         let mut messages = vec![Message::System(system)];
-        messages.extend(history);
+        messages.extend(r.history.iter().cloned());
         // One message: some chat templates reject two user messages in a row.
         let wrap_up_note = if planned { PLAN_WRAP_UP } else { WRAP_UP };
         let notes: Vec<&str> = [(cut_offs > 0, CUT_OFF), (wrap_up, wrap_up_note)]
@@ -497,9 +458,18 @@ async fn drive(r: &mut Run, sink: &Sink) -> anyhow::Result<Outcome> {
                 None => extra = Some(none),
             }
         }
-        estimated = fixed - system_tokens + messages.iter().map(message_tokens).sum::<usize>();
-        stats.estimated = estimated;
-        stats.messages = messages.len();
+        let estimated =
+            internal_specs + mcp_specs + messages.iter().map(message_tokens).sum::<usize>();
+        let mut stats = metrics::Request {
+            context_window,
+            window_source: window_origin.clone(),
+            output_reserve: reserve,
+            max_tokens: r.model.max_tokens,
+            estimate_scale: scale,
+            messages: messages.len(),
+            estimated,
+            ..request_breakdown(r, &messages, internal_specs, mcp_specs)
+        };
         let prompt = (estimated as f64 * scale).ceil() as u32;
         if let Some(window) = context_window
             && (std::mem::take(&mut server_rejected) || prompt.saturating_add(reserve) > window)
@@ -821,7 +791,7 @@ fn repeat_error(
         .map(|(call, (s, _))| (call, s.as_str()));
     for (p, result) in batch.chain(turn) {
         if p.name == c.name && same_args(&p.arguments, &c.arguments) {
-            if c.name == "read" {
+            if matches!(c.name.as_str(), "read" | "outline") {
                 let prefix = "error: already returned ";
                 let header = result.strip_prefix(prefix).unwrap_or(result);
                 if header.starts_with("[outline of ") {
@@ -865,7 +835,7 @@ fn finish(
     let output = match name {
         SKILL_TOOL if !is_error => output,
         "read" | "read_file" if !is_error => cap_read(output, cap, r.tools.root()),
-        "diff" | "read_symbol" if !is_error => cap_symbol(output, cap, r.tools.root()),
+        "diff" | "read_symbol" | "outline" if !is_error => cap_symbol(output, cap, r.tools.root()),
         _ => cap_output(output, cap, r.tools.root()),
     };
     if original_bytes > cap && (name != SKILL_TOOL || is_error) {
@@ -916,7 +886,10 @@ async fn call_tool(r: &Run, c: &ToolCall, sink: &Sink, cap: usize) -> anyhow::Re
         let (reply, answer) = oneshot::channel();
         sink(AgentEvent::Approve {
             name: name.clone(),
-            arguments: if c.name == "edit_file" {
+            arguments: if matches!(
+                c.name.as_str(),
+                "delete_lines" | "insert" | "replace_symbol"
+            ) {
                 tools::display_arguments(r.tools.root(), &r.history, c)
             } else {
                 arguments.clone()
@@ -1269,7 +1242,8 @@ async fn summarize_history(
 ) -> anyhow::Result<String> {
     let mut server_window = None;
     loop {
-        let (mut req, tool_tokens) = summary_request(r, focus);
+        let (mut req, internal_tokens, mcp_tokens) = summary_request(r, focus);
+        let tool_tokens = internal_tokens + mcp_tokens;
         let reserve = req.max_tokens.unwrap_or(DEFAULT_OUTPUT_RESERVE);
         let mut estimated = tool_tokens + req.messages.iter().map(message_tokens).sum::<usize>();
         let prompt = (estimated as f64 * r.token_scale).ceil() as u32;
@@ -1295,8 +1269,7 @@ async fn summarize_history(
             estimate_scale: r.token_scale,
             messages: req.messages.len(),
             estimated,
-            context: breakdown(&[("tool_specs", tool_tokens)], &req.messages),
-            ..metrics::Request::new()
+            ..request_breakdown(r, &req.messages, internal_tokens, mcp_tokens)
         };
         let can_retry = !pressure
             && req.messages.iter().any(
@@ -1314,7 +1287,7 @@ async fn summarize_history(
     }
 }
 
-fn summary_request(r: &Run, focus: Option<&str>) -> (ChatRequest, usize) {
+fn summary_request(r: &Run, focus: Option<&str>) -> (ChatRequest, usize, usize) {
     let system = system_prompt(
         r.access,
         &r.tools,
@@ -1329,14 +1302,7 @@ fn summary_request(r: &Run, focus: Option<&str>) -> (ChatRequest, usize) {
     if r.sub.is_none() {
         tools.extend(r.agents.spec());
     }
-    let tool_tokens = tools
-        .iter()
-        .map(|t| {
-            estimate_tokens(&t.name)
-                + estimate_tokens(&t.description)
-                + estimate_tokens(&t.parameters.to_string())
-        })
-        .sum::<usize>();
+    let (tool_tokens, mcp_tokens) = spec_split(&tools);
     let mut messages = vec![Message::System(system)];
     messages.extend(r.history.iter().cloned());
     let mut request = format!(
@@ -1354,7 +1320,7 @@ fn summary_request(r: &Run, focus: Option<&str>) -> (ChatRequest, usize) {
         tools,
         extra: r.extra.clone(),
     };
-    (req, tool_tokens)
+    (req, tool_tokens, mcp_tokens)
 }
 
 async fn send_summary(
@@ -1472,15 +1438,58 @@ fn message_tokens(m: &Message) -> usize {
     }
 }
 
-/// Estimated tokens per part of a request: the given system parts, then the history by role,
-/// with tool outputs keyed by tool name. Adds up to the `message_tokens` total.
-fn breakdown(system: &[(&str, usize)], history: &[Message]) -> BTreeMap<String, usize> {
-    let mut out: BTreeMap<String, usize> = system
-        .iter()
-        .filter(|p| p.1 > 0)
-        .map(|&(k, n)| (k.to_string(), n))
-        .collect();
-    let mut add = |k: &str, n: usize| *out.entry(k.to_string()).or_default() += n;
+/// Estimated tokens of tool specs, split into built-in tools and the external MCP aggregate
+/// (a single spec whose description carries the server/tool map).
+fn spec_split(tools: &[ToolSpec]) -> (usize, usize) {
+    let spec = |t: &ToolSpec| {
+        estimate_tokens(&t.name)
+            + estimate_tokens(&t.description)
+            + estimate_tokens(&t.parameters.to_string())
+    };
+    let mcp = tools.iter().filter(|t| t.name == "mcp").map(&spec).sum();
+    (
+        tools.iter().filter(|t| t.name != "mcp").map(&spec).sum(),
+        mcp,
+    )
+}
+
+/// Use the actual outgoing messages for both regular and compaction requests.
+fn request_breakdown(
+    r: &Run,
+    messages: &[Message],
+    builtin: usize,
+    mcp: usize,
+) -> metrics::Request {
+    let mut stats = metrics::Request::new();
+    breakdown(&mut stats, messages);
+    for (key, value) in [
+        ("agents_md", r.instructions.as_deref().map(str::trim)),
+        ("skills", r.skills.as_deref()),
+        ("repomap", r.repo_map.as_deref()),
+    ] {
+        if let Some(text) = value {
+            let tokens = estimate_tokens(text);
+            *stats.context.get_mut("system").expect("system prompt") -= tokens;
+            stats.context.insert(key.into(), tokens);
+        }
+    }
+    for (key, tokens) in [("tool_specs", builtin), ("tool_specs_mcp", mcp)] {
+        if tokens > 0 {
+            stats.context.insert(key.into(), tokens);
+        }
+    }
+    stats
+}
+
+fn breakdown(stats: &mut metrics::Request, history: &[Message]) {
+    let mut add = |key: &str, tokens: usize| {
+        *stats.context.entry(key.to_owned()).or_default() += tokens;
+        if key.starts_with("tool:") || key.starts_with("tool_args:") {
+            let part = stats.context_calls.entry(key.to_owned()).or_default();
+            part.calls += 1;
+            part.max = part.max.max(tokens);
+        }
+    };
     let mut names: HashMap<&str, &str> = HashMap::new();
     for m in history {
         match m {
@@ -1512,7 +1521,6 @@ fn breakdown(system: &[(&str, usize)], history: &[Message]) -> BTreeMap<String, 
             }
         }
     }
-    out
 }
 
 // Kept to reject placeholders generated by older versions of xarness.
@@ -1700,10 +1708,12 @@ analyze, review, plan or propose: explore, report, and stop unless the user also
 Your own conclusions are not user approval. A request to \
 change something: make the change. A terse command is a request to act on its most \
 literal reading (a tool name means that tool). Read the relevant parts before editing a file. \
-Use edit_file with start_line and end_line for whole lines. Use replace_string for substrings. \
 Change only what the task requires: no unrelated refactoring, renaming, reformatting, \
 extra features, comments, tests or new files unless asked. Ask one short question instead \
-of guessing only if no literal reading makes sense or a broader change seems necessary.";
+of guessing only if no literal reading makes sense or a broader change seems necessary. \
+Prefer replace for small changes. To add whole lines use \
+insert with position before or after and only the new lines in text. To remove lines use delete_lines. Use replace_symbol \
+for an entire definition after reading it by symbol. Avoid rewriting files for small changes.";
 
 fn system_prompt(
     access: Access,
@@ -1740,8 +1750,10 @@ fn system_prompt(
          When diff is available, start a general analysis of local changes with diff(mode=\"signatures\") \
          for a file overview and affected declarations. Verify behavior and removals in relevant \
          hunks or source, and parameter names in schemas. For a full review, inspect patches in detail.\n\
-         Use read for files and definitions instead of shell commands when available. \
-         Prefer read(symbol=\"name\") for known definitions. Use grep with context for nearby lines.\n\
+         Use read for file lines and outline for file structure when available. \
+         For local dependencies use paths like cargo:tokio, go:example.org/mod, py:requests, npm:@scope/pkg or bin:script \
+         with read_symbol, outline, grep or list_dir. Append /file for read.\n\
+         Prefer read_symbol(symbol=\"name\") for known definitions. Use grep with context for nearby lines.\n\
          For semantic navigation to a symbol's definition, prefer the available LSP tool \
          (goto_definition); use the position of a usage to navigate to an imported symbol. \
          External results give locations only: read the \
@@ -1786,9 +1798,9 @@ fn system_prompt(
         prompt.push_str(
             "\n\n# Repository map\n\nPartial list of declarations; files include line counts. \
              When definition source is needed, request the definition named in the task directly \
-             with read(symbol=\"name\"), even if absent here. For other definitions, use the listed names. \
+             with read_symbol(symbol=\"name\"), even if absent here. For other definitions, use the listed names. \
              Use grep for string literals or to locate unknown definitions. The map may be stale: \
-             if read does not find a name, fall back to grep.\n\n",
+             if read_symbol does not find a name, fall back to grep.\n\n",
         );
         prompt.push_str(map);
     }
@@ -1815,7 +1827,14 @@ mod tests {
                 })
                 .collect(),
         }];
-        let parts = breakdown(&[], &history);
+        let mut stats = metrics::Request::default();
+        breakdown(&mut stats, &history);
+        assert_eq!(stats.context_calls["tool_args:read"].calls, 2);
+        assert_eq!(
+            stats.context_calls["tool_args:read"].max,
+            estimate_tokens("read") + estimate_tokens("{}")
+        );
+        let parts = stats.context;
         assert_eq!(
             parts["tool_args:read"],
             2 * (estimate_tokens("read") + estimate_tokens("{}"))
@@ -1825,6 +1844,23 @@ mod tests {
             estimate_tokens("run") + estimate_tokens("{}")
         );
         assert_eq!(parts.values().sum::<usize>(), message_tokens(&history[0]));
+    }
+
+    #[test]
+    fn spec_split_separates_builtin_tools_from_the_mcp_aggregate() {
+        use crate::domain::ports::ToolSpec;
+        let spec = |name: &str| ToolSpec {
+            name: name.into(),
+            description: "d".into(),
+            parameters: serde_json::json!({}),
+        };
+        let per_spec = estimate_tokens("d") + estimate_tokens("{}");
+        let (internal, mcp) = spec_split(&[spec("read"), spec("mcp"), spec("grep")]);
+        assert_eq!(internal, 2 * (estimate_tokens("read") + per_spec));
+        assert_eq!(mcp, estimate_tokens("mcp") + per_spec);
+        let (internal, mcp) = spec_split(&[spec("read")]);
+        assert_eq!(internal, estimate_tokens("read") + per_spec);
+        assert_eq!(mcp, 0);
     }
 
     #[derive(Default)]
@@ -1916,6 +1952,21 @@ mod tests {
             agents: Arc::new(Subagents::default()),
             sub: None,
             background: None,
+        }
+    }
+
+    #[test]
+    fn default_edit_tools_match_the_prompt() {
+        let root = crate::adapters::lsp::tests::Workspace::new();
+        let tools = ToolRegistry::new(root.0.clone(), Arc::new(crate::skills::Skills::default()));
+        for access in [Access::Full, Access::Plan] {
+            let prompt = system_prompt(access, &tools, None, None, None, None);
+            let specs = tools.specs(access, None);
+            for name in ["replace", "insert", "delete_lines", "replace_symbol"] {
+                assert!(prompt.contains(name));
+                assert!(specs.iter().any(|s| s.name == name));
+            }
+            assert!(!specs.iter().any(|s| s.name == "edit_file"));
         }
     }
 
@@ -2021,9 +2072,8 @@ mod tests {
         ));
         let edit = ToolCall {
             id: "e".into(),
-            name: "edit_file".into(),
-            arguments: r#"{"path":"a.txt","start_line":2,"end_line":3,"new_string":"changed"}"#
-                .into(),
+            name: "delete_lines".into(),
+            arguments: r#"{"path":"a.txt","start_line":2,"end_line":3}"#.into(),
         };
         let sink: Sink = Arc::new(|_| {});
         let (results, _) =
@@ -2059,10 +2109,7 @@ mod tests {
         call_tool(&run, &edit, &sink, MIN_TOOL_OUTPUT)
             .await
             .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(file).unwrap(),
-            "private\nchanged\nlast\n"
-        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "private\nlast\n");
     }
 
     #[tokio::test]
@@ -2091,12 +2138,11 @@ mod tests {
         ]);
         let edit = |n: usize, new: &str| ToolCall {
             id: n.to_string(),
-            name: "edit_file".into(),
-            arguments:
-                serde_json::json!({"path":"a.txt","start_line":n,"end_line":n,"new_string":new})
-                    .to_string(),
+            name: "insert".into(),
+            arguments: serde_json::json!({"path":"a.txt","line":n,"position":"after","text":new})
+                .to_string(),
         };
-        let calls = [edit(1, "ONE\nextra"), edit(3, "THREE")];
+        let calls = [edit(1, "extra"), edit(3, "THREE")];
         for decline_lower in [false, true] {
             let file = root.file("a.txt", "one\ntwo\nthree\n");
             let approvals = Arc::new(Mutex::new(Vec::new()));
@@ -2107,7 +2153,7 @@ mod tests {
                 } = event
                 {
                     let args: Value = serde_json::from_str(&arguments).unwrap();
-                    let n = args["start_line"].as_u64().unwrap();
+                    let n = args["line"].as_u64().unwrap();
                     seen.lock().unwrap().push(n);
                     let answer = if decline_lower && n == 3 {
                         Answer::No(None)
@@ -2120,15 +2166,20 @@ mod tests {
             let (results, declined) = run_calls(&run, &calls, MAX_TOOL_OUTPUT, &sink).await;
             assert_eq!(*approvals.lock().unwrap(), [3, 1]);
             assert_eq!(declined, usize::from(decline_lower));
-            assert_eq!(results[0], ("edited a.txt:1-2 (+1 line)".into(), false));
+            assert!(!results[0].1);
+            assert!(results[0].0.starts_with("edited a.txt:2-2 (+1 line)\n"));
             assert_eq!(results[1].1, decline_lower);
             if !decline_lower {
-                assert_eq!(results[1].0, "edited a.txt:3-3 (+0 lines)");
+                assert!(results[1].0.starts_with("edited a.txt:4-4 (+1 line)\n"));
             }
-            let last = if decline_lower { "three" } else { "THREE" };
+            let last = if decline_lower {
+                "three"
+            } else {
+                "three\nTHREE"
+            };
             assert_eq!(
                 std::fs::read_to_string(file).unwrap(),
-                format!("ONE\nextra\ntwo\n{last}\n")
+                format!("one\nextra\ntwo\n{last}\n")
             );
         }
     }
@@ -2158,9 +2209,8 @@ mod tests {
         });
         let edit = ToolCall {
             id: "e".into(),
-            name: "edit_file".into(),
-            arguments: r#"{"path":"a.txt","start_line":2,"end_line":2,"new_string":"changed"}"#
-                .into(),
+            name: "insert".into(),
+            arguments: r#"{"path":"a.txt","line":2,"position":"after","text":"changed"}"#.into(),
         };
         let target = file.clone();
         let sink: Sink = Arc::new(move |event| {
@@ -2170,7 +2220,7 @@ mod tests {
             {
                 let preview: Value = serde_json::from_str(&arguments).unwrap();
                 assert_eq!(preview["old_string"], "two\n");
-                assert_eq!(preview["new_string"], "changed");
+                assert_eq!(preview["new_string"], "two\nchanged");
                 std::fs::write(&target, "one\nexternal\n").unwrap();
                 let _ = reply.send(Answer::Yes);
             }
@@ -2213,7 +2263,10 @@ mod tests {
         call_tool(&run, &edit, &sink, MAX_TOOL_OUTPUT)
             .await
             .unwrap();
-        assert_eq!(std::fs::read_to_string(file).unwrap(), "one\nchanged\n");
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "one\ntwo\nchanged\n"
+        );
     }
 
     #[tokio::test]
@@ -2269,7 +2322,7 @@ mod tests {
             repeats[0].1
                 && repeats[0]
                     .0
-                    .contains(r#"read(path="sidebar.rs", symbol="Sidebar::update_mcp")"#)
+                    .contains(r#"read_symbol(path="sidebar.rs", symbol="Sidebar::update_mcp")"#)
         );
         assert!(
             repeats[0]
@@ -2565,12 +2618,32 @@ mod tests {
                 tool_calls: Vec::new(),
             },
         ]);
-        let sink: Sink = Arc::new(|_| {});
+        run.skills = Some("skill list".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |event| {
+            if let AgentEvent::Metrics(stats) = event {
+                tx.send(stats).unwrap();
+            }
+        });
         assert_eq!(
             summarize_history(&run, Some("remaining work"), Some(40_000), &sink)
                 .await
                 .unwrap(),
             "summary"
+        );
+        let stats = rx.try_recv().unwrap();
+        assert!(stats.compact);
+        assert_eq!(
+            stats.context["agents_md"],
+            estimate_tokens("project instructions")
+        );
+        assert_eq!(stats.context["skills"], estimate_tokens("skill list"));
+        assert_eq!(stats.context["repomap"], estimate_tokens("src/main.rs"));
+        assert_eq!(stats.context.values().sum::<usize>(), stats.estimated);
+        assert_eq!(stats.context_calls["tool:write_file"].calls, 1);
+        assert_eq!(
+            stats.context_calls["tool:write_file"].max,
+            4 + estimate_tokens("written")
         );
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);

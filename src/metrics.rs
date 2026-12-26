@@ -38,6 +38,14 @@ pub struct Request {
     pub tools_ms: u64,
     /// Estimated prompt tokens per part: system parts, roles, `tool:<name>` outputs.
     pub context: BTreeMap<String, usize>,
+    /// Same keys and token estimates as context, restricted to tool calls in this prompt.
+    pub context_calls: BTreeMap<String, ContextCalls>,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct ContextCalls {
+    pub calls: usize,
+    pub max: usize,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -109,7 +117,7 @@ impl ReadTracker {
             after_outline: false,
         };
         event.kind = match call.name.as_str() {
-            "read" | "read_file" | "read_symbol" => {
+            "read" | "read_file" | "read_symbol" | "outline" => {
                 let a: Value = serde_json::from_str(&call.arguments).ok()?;
                 let symbol = !a["symbol"].is_null() || !a["name"].is_null();
                 let range = ["offset", "limit", "column"]
@@ -135,7 +143,7 @@ impl ReadTracker {
                 }
                 if symbol {
                     "symbol"
-                } else if a["outline"] == true {
+                } else if call.name == "outline" || a["outline"] == true {
                     "outline"
                 } else if event.outline {
                     "auto-outline"
@@ -189,16 +197,22 @@ impl ReadTracker {
 }
 
 fn edit_mode(call: &ToolCall) -> Option<&'static str> {
-    if !matches!(call.name.as_str(), "edit_file" | "replace_string") {
+    if !matches!(
+        call.name.as_str(),
+        "edit_file" | "insert" | "delete_lines" | "replace_symbol" | "replace"
+    ) {
         return None;
     }
     let a = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();
     Some(match call.name.as_str() {
+        "insert" => "insert",
+        "delete_lines" => "delete_lines",
+        "replace_symbol" => "replace_symbol",
         "edit_file" if a["start_line"].is_u64() && a["end_line"].is_u64() => "edit_file",
         "edit_file" => "edit_file (invalid)",
-        _ if !a["old_string"].is_string() => "replace_string (invalid)",
-        _ if a["replace_all"] == true => "replace_string (all)",
-        _ => "replace_string",
+        _ if !a["old_string"].is_string() => "replace (invalid)",
+        _ if a["replace_all"] == true => "replace (all)",
+        _ => "replace",
     })
 }
 
@@ -258,6 +272,7 @@ struct ModelStats {
     cached: u64,
     cache_prompt: u64,
     cache_samples: usize,
+    first_cache: Option<(u64, u64)>,
     completion: u64,
     reasoning: u64,
     reasoning_samples: usize,
@@ -365,6 +380,10 @@ pub fn summary(reqs: &[Request]) -> String {
         if let (Some(cached), Some(prompt)) = (r.cached_tokens, r.prompt_tokens)
             && prompt > 0
         {
+            let cached = cached.min(prompt);
+            if m.requests == 1 {
+                m.first_cache = Some((prompt.into(), cached.into()));
+            }
             m.cached += cached as u64;
             m.cache_prompt += prompt as u64;
             m.cache_samples += 1;
@@ -443,6 +462,32 @@ pub fn summary(reqs: &[Request]) -> String {
             ));
         }
         out.push(line);
+        if m.requests > 1 && m.cache_samples > 0 {
+            let first = m
+                .first_cache
+                .map_or_else(|| "unknown".into(), |(p, c)| k((p - c) as usize));
+            let (prompt, cached) = m.first_cache.unwrap_or_default();
+            let later_prompt = m.cache_prompt - prompt;
+            let later_cached = m.cached - cached;
+            let later = if later_prompt == 0 {
+                "unknown".into()
+            } else {
+                let samples = m.cache_samples - usize::from(m.first_cache.is_some());
+                let coverage = if samples == m.requests - 1 {
+                    String::new()
+                } else {
+                    format!(" on {samples}/{} requests", m.requests - 1)
+                };
+                format!(
+                    "{} ({:.1}% cached{coverage})",
+                    k((later_prompt - later_cached) as usize),
+                    100.0 * later_cached as f64 / later_prompt as f64
+                )
+            };
+            out.push(format!(
+                "  uncached prompt: first {first} · subsequent {later}"
+            ));
+        }
         out.push(format!(
             "  {} tool calls, {} errors ({}%), {} context overflows",
             m.tool_calls,
@@ -471,53 +516,56 @@ pub fn summary(reqs: &[Request]) -> String {
         out.push(format!("tools: {}", list.join(" · ")));
     }
 
-    let mut context = scaled_context(&reqs[reqs.len() - 1]);
-    let mut args = Vec::new();
-    context.retain(|key, value| {
-        if let Some(name) = key.strip_prefix("tool_args:") {
-            args.push((name.to_owned(), *value));
-            false
-        } else {
-            true
-        }
-    });
-    if !args.is_empty() {
-        context.insert("tool_args".into(), args.iter().map(|(_, n)| n).sum());
-        out.push(format!(
-            "tool_args of the last request: {}",
-            token_parts(args)
-        ));
-    }
-    let total: f64 = context.values().sum();
-    let parts = token_parts(context.into_iter().collect());
-    out.push(format!(
-        "context of the last request (~{}): {}",
-        k(total as usize),
-        parts
-    ));
+    append_context(&mut out, reqs.last().unwrap());
     out.join("\n")
 }
 
-fn token_parts(mut parts: Vec<(String, f64)>) -> String {
-    parts.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let parts: Vec<String> = parts
-        .into_iter()
-        .filter(|(_, n)| *n >= 1.0)
-        .map(|(name, n)| format!("{name} {}", k(n as usize)))
-        .collect();
-    parts.join(" · ")
-}
-
-/// Estimates corrected by the server's count of the same prompt, when it reported one.
-fn scaled_context(r: &Request) -> BTreeMap<String, f64> {
+fn append_context(out: &mut Vec<String>, r: &Request) {
     let scale = match r.prompt_tokens {
         Some(p) if r.estimated > 0 => p as f64 / r.estimated as f64,
         _ => 1.0,
     };
-    r.context
+    let tokens = |n: usize| k((n as f64 * scale).round() as usize);
+    let mut parts = r.context.iter().collect::<Vec<_>>();
+    parts.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+    let kind = if r.compact { ", compaction" } else { "" };
+    out.push(format!(
+        "context of the last request (~{}{kind}):",
+        tokens(r.context.values().sum())
+    ));
+    let other = parts
         .iter()
-        .map(|(k, &n)| (k.clone(), n as f64 * scale))
-        .collect()
+        .filter(|(key, _)| !key.starts_with("tool:") && !key.starts_with("tool_args:"))
+        .map(|(key, n)| format!("{key} {}", tokens(**n)))
+        .collect::<Vec<_>>();
+    if !other.is_empty() {
+        out.push(format!("  {}", other.join(" · ")));
+    }
+    for (prefix, label) in [("tool:", "tool results"), ("tool_args:", "tool_args")] {
+        let total = parts
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(_, n)| **n)
+            .sum::<usize>();
+        if total == 0 {
+            continue;
+        }
+        out.push(format!("  {label} (~{}):", tokens(total)));
+        for &(key, &n) in &parts {
+            if let Some(name) = key.strip_prefix(prefix) {
+                let mut line = format!("    {name} {}", tokens(n));
+                if let Some(part) = r.context_calls.get(key) {
+                    let unit = if part.calls == 1 { "call" } else { "calls" };
+                    line.push_str(&format!(
+                        " · {} {unit} · max {}",
+                        part.calls,
+                        tokens(part.max)
+                    ));
+                }
+                out.push(line);
+            }
+        }
+    }
 }
 
 fn percent(part: u64, total: u64) -> u64 {
@@ -567,7 +615,7 @@ mod tests {
             json!({"path":"./src/../src/private.rs","symbol":"secret"}),
         );
         let full = call("read", json!({"path":"src/private.rs","offset":1}));
-        let another = call("read", json!({"path":"other.rs","outline":true}));
+        let another = call("outline", json!({"path":"other.rs"}));
         let result = "[outline of src/private.rs]";
         r.tools = vec![
             tracker.record(root, 0, &outline, result, false),
@@ -763,18 +811,14 @@ mod tests {
                 serde_json::json!({"start_line":1,"end_line":4}),
                 true,
             ),
+            ("replace", serde_json::json!({"old_string":"secret"}), false),
             (
-                "replace_string",
-                serde_json::json!({"old_string":"secret"}),
-                false,
-            ),
-            (
-                "replace_string",
+                "replace",
                 serde_json::json!({"old_string":"secret","replace_all":true}),
                 false,
             ),
             ("edit_file", serde_json::json!({"start_line":1}), true),
-            ("replace_string", serde_json::json!({}), true),
+            ("replace", serde_json::json!({}), true),
         ] {
             r.tools
                 .push(tracker.record(Path::new("."), 1, &call(name, args), "", error));
@@ -783,7 +827,7 @@ mod tests {
         let out = summary(&[r]);
         assert!(
             out.contains(
-                "edits: edit_file 1, 1 err · edit_file (invalid) 1, 1 err · replace_string 1 · replace_string (all) 1 · replace_string (invalid) 1, 1 err"
+                "edits: edit_file 1, 1 err · edit_file (invalid) 1, 1 err · replace 1 · replace (all) 1 · replace (invalid) 1, 1 err"
             ),
             "{out}"
         );
@@ -799,13 +843,47 @@ mod tests {
             ("tool_args:read".into(), 10),
             ("tool:run".into(), 60),
         ]);
+        r.compact = true;
+        r.context_calls
+            .insert("tool_args:run".into(), ContextCalls { calls: 2, max: 20 });
+        r.context_calls
+            .insert("tool:run".into(), ContextCalls { calls: 2, max: 55 });
         let out = summary(&[r.clone(), r]);
         assert!(
-            out.contains("tool_args of the last request: run 60 · read 20"),
+            out.contains("context of the last request (~200, compaction)"),
             "{out}"
         );
         assert!(
-            out.contains("context of the last request (~200): tool:run 120 · tool_args 80"),
+            out.contains("tool_args (~80):\n    run 60 · 2 calls · max 40"),
+            "{out}"
+        );
+        assert!(
+            out.contains("tool results (~120):\n    run 120 · 2 calls · max 110"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn first_cache_is_per_model_and_never_shifts_to_the_first_known_sample() {
+        let mut other = request(Some(100), Some(0));
+        other.model = "other".into();
+        let out = summary(&[
+            request(Some(100), None),
+            other,
+            request(Some(1000), Some(998)),
+            request(Some(50), None),
+        ]);
+        assert!(
+            out.contains("first unknown · subsequent 2 (99.8% cached on 1/2 requests)"),
+            "{out}"
+        );
+        let out = summary(&[
+            request(Some(100), Some(0)),
+            request(Some(200), Some(150)),
+            request(Some(300), Some(250)),
+        ]);
+        assert!(
+            out.contains("first 100 · subsequent 100 (80.0% cached)"),
             "{out}"
         );
     }

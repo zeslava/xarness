@@ -52,6 +52,9 @@ pub enum Event {
         sessions: Vec<Summary>,
         show: bool,
     },
+    Cleaned {
+        result: io::Result<(usize, u64)>,
+    },
 }
 
 enum WriteBatch {
@@ -77,6 +80,10 @@ enum Work {
     List {
         root: PathBuf,
         show: bool,
+    },
+    Clean {
+        root: PathBuf,
+        days: u64,
     },
     Flush(oneshot::Sender<io::Result<()>>),
 }
@@ -118,6 +125,11 @@ impl Writer {
                         let _ = events.send(Event::Listed {
                             sessions: list(&root),
                             show,
+                        });
+                    }
+                    Work::Clean { root, days } => {
+                        let _ = events.send(Event::Cleaned {
+                            result: clean(&root, days, &mut failed),
                         });
                     }
                     Work::Resume {
@@ -206,6 +218,14 @@ impl Writer {
         })
     }
 
+    /// Delete saved sessions older than `days` days. Returns (removed count, bytes freed).
+    pub fn clean(&self, root: &Path, days: u64) -> io::Result<()> {
+        self.send(Work::Clean {
+            root: root.to_path_buf(),
+            days,
+        })
+    }
+
     /// Wait for all preceding writes, including compaction checkpoints.
     pub async fn flush(&self) -> io::Result<()> {
         let (tx, rx) = oneshot::channel();
@@ -269,6 +289,46 @@ impl Summary {
 
 fn dir(root: &Path) -> PathBuf {
     root.join(".xarness").join("sessions")
+}
+
+/// Delete session files untouched for more than `days` days; returns (removed count, bytes freed).
+/// A session with pending writes is never removed.
+fn clean(root: &Path, days: u64, failed: &mut HashSet<PathBuf>) -> io::Result<(usize, u64)> {
+    let cutoff = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| io::Error::other("clock before the epoch"))?
+        .as_secs()
+        .saturating_sub(days.saturating_mul(86400));
+    let mut removed = 0;
+    let mut freed = 0;
+    let entries = fs::read_dir(dir(root)).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            io::Error::other("no saved sessions")
+        } else {
+            e
+        }
+    })?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "jsonl") || failed.contains(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let modified = meta.modified().ok();
+        let age = modified
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map_or(u64::MAX, |d| d.as_secs());
+        if age >= cutoff {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+            freed += meta.len();
+        }
+    }
+    Ok((removed, freed))
 }
 
 impl Session {
@@ -646,5 +706,40 @@ mod tests {
         let (_, history, _) = Session::open(session.path.clone()).unwrap();
         assert!(matches!(&history[..], [Message::User(t)] if t == "second summary"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clean_deletes_only_sessions_older_than_the_cutoff() {
+        let root = temp_root("clean");
+        let dir = dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        let old_path = dir.join("1.jsonl");
+        fs::write(&old_path, "{}\n").unwrap();
+        // Backdate the old session past the cutoff.
+        let past = UNIX_EPOCH + std::time::Duration::from_secs(40 * 86400);
+        #[cfg(unix)]
+        {
+            use std::fs::FileTimes;
+            File::options()
+                .write(true)
+                .open(&old_path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(past))
+                .unwrap();
+        }
+        let fresh_path = dir.join("2.jsonl");
+        fs::write(&fresh_path, "{}\n").unwrap();
+
+        let mut failed = HashSet::new();
+        let (removed, freed) = clean(&root, 30, &mut failed).unwrap();
+        assert_eq!((removed, freed), (1, 3));
+        assert!(!old_path.exists());
+        assert!(fresh_path.exists());
+        assert!(failed.is_empty());
+
+        // Missing directory is an explicit error, not a panic.
+        fs::remove_dir_all(&root).unwrap();
+        let err = clean(&root, 30, &mut HashSet::new()).unwrap_err();
+        assert_eq!(err.to_string(), "no saved sessions");
     }
 }

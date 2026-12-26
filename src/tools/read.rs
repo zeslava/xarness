@@ -11,6 +11,7 @@ use futures::future::{self, BoxFuture};
 use crate::domain::ports::{Tool, ToolSpec};
 
 pub struct Read;
+pub struct Outline;
 
 /// Retained for subagents explicitly restricted to the old file-only tool.
 pub struct ReadFile;
@@ -34,18 +35,8 @@ impl Tool for Read {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".into(),
-            description: "Read files or definitions. Give path, symbol, or both. Prefer symbol for known names. Path alone shows an outline for structured files over 4096 bytes, otherwise text. For source lines use offset and optional limit instead of symbol or outline. Truncated results include the next offset and, for partial lines, column.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "File, or directory for symbol search (default: project root)" },
-                    "symbol": { "anyOf": [{"type":"string"}, {"type":"array", "items":{"type":"string"}, "minItems":1}], "description":"Exact definition name, qualified name (Type::method), Markdown heading, or list of these" },
-                    "outline": { "type":"boolean", "description":"List definitions and line ranges for a file without bodies" },
-                    "offset": { "type": "integer", "description": "1-based line to start from" },
-                    "limit": { "type": "integer", "description": "Max lines to return (default: through end of file, subject to output budget)" },
-                    "column": { "type": "integer", "minimum": 1, "description": "1-based Unicode character column in the starting line (default 1); use the returned continuation for long lines" }
-                }
-            }),
+            description: "Read numbered lines. Path alone may return an outline above 4 KiB. Use offset=1 for text.".into(),
+            ..ReadFile.spec()
         }
     }
 
@@ -58,18 +49,40 @@ impl Tool for Read {
     }
 }
 
+impl Tool for Outline {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "outline".into(),
+            description: "List definitions and line ranges in a file.".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{"path":{"type":"string"}},
+                "required":["path"]
+            }),
+        }
+    }
+
+    fn mutating(&self) -> bool {
+        false
+    }
+
+    fn run(&self, args: Value, root: &Path) -> BoxFuture<'static, Result<String>> {
+        future::ready(Read.call(json!({"path":args["path"], "outline":true}), root)).boxed()
+    }
+}
+
 impl Tool for ReadFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_file".into(),
-            description: "Read a text file with 1-based line numbers. Pass only path for the whole file, or offset and limit for a specific range. Truncated results include the next offset and, for partial lines, column.".into(),
+            description: "Read numbered lines from a text file.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path relative to the working directory" },
-                    "offset": { "type": "integer", "description": "1-based line to start from" },
-                    "limit": { "type": "integer", "description": "Max lines to return (default: through end of file, subject to output budget)" },
-                    "column": { "type": "integer", "minimum": 1, "description": "1-based Unicode character column in the starting line (default 1); use the returned continuation for long lines" }
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer", "description": "First line (1-based)" },
+                    "limit": { "type": "integer", "description": "Max lines" },
+                    "column": { "type": "integer", "minimum": 1, "description": "Resume a partial line at this Unicode column (1-based)" }
                 },
                 "required": ["path"]
             }),
@@ -103,7 +116,7 @@ impl Read {
         let file = super::resolve_path(root, path)?;
         ensure!(
             !file.is_dir(),
-            "pass symbol to search a directory, or use list_dir"
+            "use read_symbol to search a directory, or use list_dir"
         );
         let text = std::fs::read_to_string(file).with_context(|| format!("reading {path}"))?;
         if !range && (a.outline || text.len() > OUTLINE_THRESHOLD) {

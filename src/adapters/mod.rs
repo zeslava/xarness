@@ -310,6 +310,7 @@ mod tests {
             agents: Default::default(),
             agents_parallel: true,
             auto_compact: None,
+            session_max_age_days: 30,
         };
 
         fill_models(&mut config).await;
@@ -363,6 +364,7 @@ mod tests {
             agents: Default::default(),
             agents_parallel: true,
             auto_compact: None,
+            session_max_age_days: 30,
         };
         fill_models(&mut config).await;
         assert_eq!(config.providers["a"].models[0].id, "m");
@@ -408,6 +410,7 @@ mod tests {
             agents: Default::default(),
             agents_parallel: true,
             auto_compact: None,
+            session_max_age_days: 30,
         };
         fill_models(&mut config).await;
         let p = &config.providers["local"];
@@ -475,6 +478,7 @@ mod tests {
             agents: Default::default(),
             agents_parallel: true,
             auto_compact: None,
+            session_max_age_days: 30,
         };
         fill_models(&mut config).await;
         let p = &config.providers["local"];
@@ -497,6 +501,7 @@ mod tests {
             agents: Default::default(),
             agents_parallel: true,
             auto_compact: None,
+            session_max_age_days: 30,
         };
         fill_models(&mut config).await;
         let p = &config.providers["local"];
