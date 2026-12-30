@@ -42,7 +42,7 @@ impl Tool for RunCommand {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "run".into(),
-            description: "Run a shell command in the working directory (120s timeout). Use read for file contents. Run builds, tests and linters directly in separate calls. If a check needs a pipeline, set pipefail and make that pipeline the last command. Long output is condensed and saved to a named file. Background commands return a job ID and report on exit.".into(),
+            description: "Run a shell command in the working directory (120s timeout). Use dedicated tools for source navigation. Run builds, tests and linters directly in separate calls. If a check needs a pipeline, set pipefail and make that pipeline the last command. Long output is condensed and saved to a named file. Background commands return a job ID and report on exit.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

@@ -240,6 +240,7 @@ fn sidebar_pane(f: &mut Frame, area: Rect, sidebar: &mut Sidebar, side: bool, no
         Screen::AgentList => "Agents".into(),
         Screen::Mcp => "MCP".into(),
         Screen::Stats => "Stats".into(),
+        Screen::Map => "Map".into(),
         Screen::AgentOutput(id) => sidebar
             .get(id)
             .map(|r| {
@@ -377,6 +378,16 @@ fn sidebar_pane(f: &mut Frame, area: Rect, sidebar: &mut Sidebar, side: bool, no
             );
             if let Some(sel) = sidebar.selection {
                 highlight(f.buffer_mut(), content, sidebar.stats_view.top, sel);
+            }
+        }
+        Screen::Map => {
+            sidebar.map_view.update(&sidebar.map, content);
+            sidebar
+                .map
+                .prepare(content.width)
+                .paint(content, sidebar.map_view.top, f.buffer_mut());
+            if let Some(sel) = sidebar.selection {
+                highlight(f.buffer_mut(), content, sidebar.map_view.top, sel);
             }
         }
         Screen::Closed => {}
@@ -840,6 +851,7 @@ pub(super) fn log_text(log: &[Entry], width: u16) -> Text<'static> {
             ),
             Entry::Mcp(pane) => lines.extend(info::mcp_lines(pane, width)),
             Entry::Stats(t) => lines.extend(info::stats_lines(t)),
+            Entry::Map(t) => lines.extend(info::map_lines(t)),
         }
         lines.push(Line::default());
     }

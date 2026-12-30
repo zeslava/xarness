@@ -16,6 +16,7 @@ pub(super) enum Screen {
     AgentOutput(ExecutionId),
     Mcp,
     Stats,
+    Map,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +72,9 @@ pub(super) struct Sidebar {
     pub stats: Log,
     stats_text: Option<String>,
     pub stats_view: Viewport,
+    pub map: Log,
+    map_text: Option<String>,
+    pub map_view: Viewport,
     /// Drag selection inside the pane, in the same content coordinates as the main log's.
     pub selection: Option<Selection>,
 }
@@ -251,6 +255,7 @@ impl Sidebar {
         match self.screen {
             Screen::Mcp => Some(selected_text(&mut self.mcp.prepare(width), width, sel)),
             Screen::Stats => Some(selected_text(&mut self.stats.prepare(width), width, sel)),
+            Screen::Map => Some(selected_text(&mut self.map.prepare(width), width, sel)),
             Screen::AgentOutput(id) => Some(selected_text(
                 &mut self.get_mut(id)?.log.prepare(width),
                 width,
@@ -277,6 +282,17 @@ impl Sidebar {
     pub fn open_stats(&mut self) {
         self.begin();
         self.set_screen(Screen::Stats);
+    }
+    pub fn update_map(&mut self, text: String) {
+        if self.map_text.as_ref() != Some(&text) {
+            self.map.clear();
+            self.map.push(Entry::Map(text.clone()));
+            self.map_text = Some(text);
+        }
+    }
+    pub fn open_map(&mut self) {
+        self.begin();
+        self.set_screen(Screen::Map);
     }
     pub fn open(&mut self, id: ExecutionId) {
         if self.get(id).is_some() {
@@ -328,6 +344,7 @@ impl Sidebar {
             }
             Screen::Mcp => self.mcp_view.scroll(&self.mcp, delta),
             Screen::Stats => self.stats_view.scroll(&self.stats, delta),
+            Screen::Map => self.map_view.scroll(&self.map, delta),
             _ => {}
         }
     }
@@ -362,6 +379,13 @@ impl Sidebar {
                     self.stats_view.end();
                 } else {
                     self.stats_view.home(&self.stats);
+                }
+            }
+            Screen::Map => {
+                if end {
+                    self.map_view.end();
+                } else {
+                    self.map_view.home(&self.map);
                 }
             }
             _ => {}

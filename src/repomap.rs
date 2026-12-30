@@ -1,6 +1,6 @@
 //! Repository map for the system prompt: every file with its line count and the definitions
-//! found by tree-sitter tag queries. Built once and kept byte-identical between requests so
-//! the server's KV cache stays valid; it is only rebuilt on `/map` and on compaction. Definitions
+//! found by tree-sitter tag queries. Rebuilt at session boundaries, on `/map` and on
+//! compaction to keep the prompt cacheable between edits. Definitions
 //! are listed without line numbers: those go stale with every edit, names rarely do, and
 //! `read` finds code by name.
 //!

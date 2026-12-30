@@ -1750,13 +1750,15 @@ fn system_prompt(
          When diff is available, start a general analysis of local changes with diff(mode=\"signatures\") \
          for a file overview and affected declarations. Verify behavior and removals in relevant \
          hunks or source, and parameter names in schemas. For a full review, inspect patches in detail.\n\
-         Use read for file lines and outline for file structure when available. \
+         For code navigation use dedicated tools when available, before shell commands.\n\
+         - Read definitions directly: read_symbol(symbol=\"Type::method\") or read_symbol(symbol=[\"foo\", \"bar\"]). Omit path to search the project.\n\
+         - Discover names with outline(path=\"file.rs\"), then read_symbol for relevant bodies.\n\
+         - Find callers and references with find_usages(path=\"file.rs\", name=\"Type::method\"). Check callers before changing a signature.\n\
+         - Resolve an import or use site with goto_definition(path=\"file.rs\", line=12, column=5).\n\
+         - Use grep for literals, patterns or unknown names. Use read for text, specific lines or continuations.\n\
          For local dependencies use paths like cargo:tokio, go:example.org/mod, py:requests, npm:@scope/pkg or bin:script \
          with read_symbol, outline, grep or list_dir. Append /file for read.\n\
-         Prefer read_symbol(symbol=\"name\") for known definitions. Use grep with context for nearby lines.\n\
-         For semantic navigation to a symbol's definition, prefer the available LSP tool \
-         (goto_definition); use the position of a usage to navigate to an imported symbol. \
-         External results give locations only: read the \
+         External LSP results give locations only: read the \
          returned dependency source when implementation details are needed, with approval for \
          outside-root paths. For library/API documentation and examples, use a relevant available \
          MCP tool, specifying the project's dependency version and checking whether the returned \
@@ -1765,14 +1767,12 @@ fn system_prompt(
          releases is necessary. Use text search when semantic navigation is unavailable, fails, \
          or leaves a specific gap. Do not claim a tool is unreliable without an observed failure, \
          or claim capabilities absent from its schema.\n\
-         For symbol usages, prefer find_usages when available. For a question asking only where \
+         For a question asking only where \
          a symbol is used, an untruncated result without an incompleteness warning is sufficient, \
          including zero matches: answer only with files, lines and enclosing callers when available, \
          or report no usages, then stop. Explain behavior only when explicitly requested and \
          verified in source. Resolve ambiguous symbols with a qualified name or position. \
-         Use grep when semantic search is unavailable, \
-         fails, or leaves a specific coverage gap. For these questions, read source only for \
-         requested details missing from the result.\n\
+         For usage-only questions, read source only for requested details missing from the result.\n\
          When the user says you are wrong, do not apologize or agree yet: re-check with tools, then \
          state what the code shows. If you were wrong, correct your answer; otherwise cite the \
          evidence.\n\
@@ -1796,11 +1796,8 @@ fn system_prompt(
     }
     if let Some(map) = repo_map {
         prompt.push_str(
-            "\n\n# Repository map\n\nPartial list of declarations; files include line counts. \
-             When definition source is needed, request the definition named in the task directly \
-             with read_symbol(symbol=\"name\"), even if absent here. For other definitions, use the listed names. \
-             Use grep for string literals or to locate unknown definitions. The map may be stale: \
-             if read_symbol does not find a name, fall back to grep.\n\n",
+            "\n\n# Repository map\n\nPartial snapshot of declarations and file line counts. Prefer current tool results. \
+             Try read_symbol even for names missing here. If a name is stale, locate it with grep.\n\n",
         );
         prompt.push_str(map);
     }
@@ -2298,6 +2295,7 @@ mod tests {
         let calls = vec![range.clone(), outline.clone()];
         let (results, _) = run_calls(&run, &calls, MAX_TOOL_OUTPUT, &sink).await;
         assert!(results[1].0.starts_with("[outline of "));
+        assert!(!results[1].0.contains("offset=1"));
         run.history.push(Message::Assistant {
             content: String::new(),
             reasoning: String::new(),
@@ -2324,11 +2322,7 @@ mod tests {
                     .0
                     .contains(r#"read_symbol(path="sidebar.rs", symbol="Sidebar::update_mcp")"#)
         );
-        assert!(
-            repeats[0]
-                .0
-                .contains(r#"read(path="sidebar.rs", offset=1)"#)
-        );
+        assert!(!repeats[0].0.contains("offset=1"));
         assert!(repeats[2].0.contains("this exact call"));
         run.history.push(Message::User("next".into()));
         assert!(repeat_error(&run, &[], &[], &outline).is_none());

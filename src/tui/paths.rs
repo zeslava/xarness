@@ -10,6 +10,8 @@ use super::commands::Completion;
 struct Mention {
     range: Range<usize>,
     prefix: String,
+    /// The `/cd` argument completes bare paths, without the `@` mention syntax.
+    cd: bool,
 }
 
 fn byte_at(text: &str, cursor: usize) -> usize {
@@ -57,7 +59,53 @@ fn mention(input: &str, cursor: usize) -> Option<Mention> {
     } else {
         raw.to_string()
     };
-    Some(Mention { range, prefix })
+    Some(Mention {
+        range,
+        prefix,
+        cd: false,
+    })
+}
+
+/// `/cd <dir>` completes paths like `@` mentions, but inserts the bare path.
+/// The command name itself (cursor before the argument) is left to slash completion.
+fn cd_mention(input: &str, cursor: usize) -> Option<Mention> {
+    let cursor = byte_at(input, cursor);
+    let rest = input.strip_prefix("/cd")?;
+    let spaces = rest.len() - rest.trim_start().len();
+    if spaces == 0 {
+        return None;
+    }
+    let body = "/cd".len() + spaces;
+    let quoted = input[body..].starts_with('"');
+    let mut end = input.len();
+    if quoted {
+        let mut escaped = false;
+        for (i, c) in input[body + 1..].char_indices() {
+            if c == '"' && !escaped {
+                end = body + 1 + i + 1;
+                break;
+            }
+            escaped = c == '\\' && !escaped;
+        }
+    } else if let Some(i) = input[body..].find(char::is_whitespace) {
+        end = body + i;
+    }
+    // The cursor owns the argument; an empty argument (cursor at its start) still completes.
+    if !((cursor > body && cursor <= end) || (cursor == body && body == end)) {
+        return None;
+    }
+    let raw = &input[body..cursor];
+    let prefix = if let Some(raw) = raw.strip_prefix('"') {
+        let raw = raw.strip_suffix('"').unwrap_or(raw);
+        serde_json::from_str::<String>(&format!("\"{raw}\"")).ok()?
+    } else {
+        raw.to_string()
+    };
+    Some(Mention {
+        range: body..end,
+        prefix,
+        cd: true,
+    })
 }
 
 /// Give the model unambiguous paths while keeping mention syntax in the input and log.
@@ -171,7 +219,7 @@ impl Paths {
             self.dismissed = None;
         }
         self.active = if enabled && self.dismissed.is_none() {
-            mention(input, cursor)
+            mention(input, cursor).or_else(|| cd_mention(input, cursor))
         } else {
             None
         };
@@ -245,7 +293,11 @@ impl Paths {
                 Completion {
                     label: path.clone(),
                     desc: if e.directory { "directory" } else { "file" }.into(),
-                    insert: format!("@{}", quoted(&path)),
+                    insert: if m.cd {
+                        quoted(&path)
+                    } else {
+                        format!("@{}", quoted(&path))
+                    },
                 }
             })
             .take(100)
@@ -303,6 +355,48 @@ mod tests {
             "my service/src/"
         );
         assert_eq!(mention("@\"my service", 12).unwrap().prefix, "my service");
+    }
+
+    #[test]
+    fn cd_argument_completes_like_mentions() {
+        let m = cd_mention("/cd src/ma", 10).unwrap();
+        assert_eq!(&"/cd src/ma"[m.range], "src/ma");
+        assert_eq!(m.prefix, "src/ma");
+        // An empty argument right after the space completes the current directory.
+        let m = cd_mention("/cd ", 4).unwrap();
+        assert_eq!(m.prefix, "");
+        assert_eq!(m.range, 4..4);
+        // The command name itself is left to slash completion.
+        assert!(cd_mention("/cd", 3).is_none());
+        assert!(cd_mention("/cdx a", 6).is_none());
+        // A cursor before the argument does not trigger path completion.
+        assert!(cd_mention("/cd src", 2).is_none());
+        // Quoted arguments with spaces decode like @ mentions.
+        let m = cd_mention("/cd \"my service/", 16).unwrap();
+        assert_eq!(m.prefix, "my service/");
+        // A mention inside a /cd argument keeps the @ syntax.
+        assert!(!mention("/cd @src", 8).unwrap().cd);
+    }
+
+    #[tokio::test]
+    async fn cd_completion_inserts_bare_paths() {
+        let base = std::env::temp_dir().join(format!("xarness-cd-paths-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("my service")).unwrap();
+        std::fs::write(base.join("my service/main.rs"), "").unwrap();
+        let mut paths = Paths::new(base.clone());
+        let mut input = String::from("/cd my");
+        let mut cursor = input.chars().count();
+        paths.refresh(&input, cursor, true);
+        paths.receive().await;
+        assert_eq!(paths.completions()[0].label, "my service/");
+        assert!(paths.accept(0, &mut input, &mut cursor));
+        // Paths with spaces are quoted; the cursor continues inside the closing quote.
+        assert_eq!(input, "/cd \"my service/\"");
+        paths.refresh(&input, cursor, true);
+        paths.receive().await;
+        assert!(paths.accept(0, &mut input, &mut cursor));
+        assert_eq!(input, "/cd \"my service/main.rs\" ");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

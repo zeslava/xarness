@@ -35,7 +35,7 @@ impl Tool for Read {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".into(),
-            description: "Read numbered lines. Path alone may return an outline above 4 KiB. Use offset=1 for text.".into(),
+            description: "Read non-code text, specific lines or a continuation. For code definitions use read_symbol. Path alone may return an outline above 4 KiB.".into(),
             ..ReadFile.spec()
         }
     }
@@ -53,7 +53,7 @@ impl Tool for Outline {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "outline".into(),
-            description: "List definitions and line ranges in a file.".into(),
+            description: "Discover definitions and line ranges in a file. Pass the relevant names to read_symbol.".into(),
             parameters: json!({
                 "type":"object",
                 "properties":{"path":{"type":"string"}},

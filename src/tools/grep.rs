@@ -49,7 +49,7 @@ impl Tool for Grep {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "grep".into(),
-            description: "Regex search respecting .gitignore. Use mode=files when only paths are needed, count for matching-line counts per file, content for source lines. Filter with path/glob. Up to 50 entries; long hits may be clipped around the first match (…). Prefer find_usages for semantic references.".into(),
+            description: "Search literals, patterns or unknown names by regex respecting .gitignore. Use mode=files when only paths are needed, count for matching-line counts per file, content for source lines. Filter with path/glob. Up to 50 entries; long hits may be clipped around the first match (…). Prefer find_usages for semantic references.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

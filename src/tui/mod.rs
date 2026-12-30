@@ -98,7 +98,7 @@ async fn event_loop(
     mut background_rx: mpsc::UnboundedReceiver<crate::agent::BackgroundEvent>,
     mut mcp_rx: mpsc::UnboundedReceiver<mcp::Connected>,
     mut job_rx: mpsc::UnboundedReceiver<String>,
-    mut map_rx: mpsc::UnboundedReceiver<Option<crate::repomap::RepoMap>>,
+    mut map_rx: mpsc::UnboundedReceiver<(u64, Option<crate::repomap::RepoMap>)>,
 ) -> Result<()> {
     let result: Result<()> = async {
         let mut events = EventStream::new();
@@ -141,7 +141,7 @@ async fn event_loop(
                 Some(ev) = background_rx.recv() => app.on_background(ev),
                 Some(servers) = mcp_rx.recv() => app.on_mcp(servers),
                 Some(report) = job_rx.recv() => app.on_job(report),
-                Some(map) = map_rx.recv() => app.on_repo_map(map),
+                Some((generation, map)) = map_rx.recv() => app.on_repo_map(generation, map),
                 _ = app.paths.receive() => {},
                 _ = app.location.receive() => {},
                 Some(event) = app.writer.events.recv() => app.on_session(event),

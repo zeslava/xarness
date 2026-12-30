@@ -301,13 +301,12 @@ fn clean(root: &Path, days: u64, failed: &mut HashSet<PathBuf>) -> io::Result<(u
         .saturating_sub(days.saturating_mul(86400));
     let mut removed = 0;
     let mut freed = 0;
-    let entries = fs::read_dir(dir(root)).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            io::Error::other("no saved sessions")
-        } else {
-            e
-        }
-    })?;
+    let entries = match fs::read_dir(dir(root)) {
+        Ok(entries) => entries,
+        // No sessions directory means there is nothing to clean.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e),
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|e| e != "jsonl") || failed.contains(&path) {
@@ -737,9 +736,9 @@ mod tests {
         assert!(fresh_path.exists());
         assert!(failed.is_empty());
 
-        // Missing directory is an explicit error, not a panic.
+        // Missing directory is not an error: nothing to clean.
         fs::remove_dir_all(&root).unwrap();
-        let err = clean(&root, 30, &mut HashSet::new()).unwrap_err();
-        assert_eq!(err.to_string(), "no saved sessions");
+        let (removed, freed) = clean(&root, 30, &mut HashSet::new()).unwrap();
+        assert_eq!((removed, freed), (0, 0));
     }
 }

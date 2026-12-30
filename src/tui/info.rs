@@ -129,6 +129,137 @@ fn load_style(pct: u64) -> Style {
     Style::new().fg(color).bold()
 }
 
+/// Colors the repo map, lightly: file paths cyan, definition keywords magenta, definition
+/// names yellow. Unindented lines are paths; indented ones are declarations.
+pub(super) fn map_lines(text: &str) -> Vec<Line<'static>> {
+    text.lines().map(map_line).collect()
+}
+
+const PATH: Style = Style::new().fg(Color::Cyan).bold();
+const NAME: Style = Style::new().fg(Color::Yellow).bold();
+const KEYWORDS: &[&str] = &[
+    "abstract",
+    "async",
+    "class",
+    "const",
+    "coroutine",
+    "crate",
+    "data",
+    "def",
+    "default",
+    "enum",
+    "extern",
+    "export",
+    "extension",
+    "final",
+    "fn",
+    "func",
+    "fun",
+    "function",
+    "impl",
+    "in",
+    "interface",
+    "macro",
+    "macro_rules",
+    "method",
+    "mod",
+    "module",
+    "namespace",
+    "object",
+    "open",
+    "override",
+    "package",
+    "private",
+    "private_proposed",
+    "protocol",
+    "pub",
+    "public",
+    "record",
+    "sealed",
+    "sig",
+    "static",
+    "struct",
+    "trait",
+    "type",
+    "union",
+    "unsafe",
+    "val",
+    "variant",
+    "virtual",
+];
+
+fn map_line(line: &str) -> Line<'static> {
+    if line.trim().is_empty() {
+        return Line::default();
+    }
+    let indent_len = line.len() - line.trim_start().len();
+    let trimmed = &line[indent_len..];
+    if indent_len == 0 {
+        // A path line, optionally with the " (N lines)" suffix.
+        return match trimmed.rfind(" (") {
+            Some(pos) => Line::from(vec![
+                Span::styled(trimmed[..pos].to_string(), PATH),
+                Span::styled(trimmed[pos..].to_string(), Style::new().dim()),
+            ]),
+            None => Line::from(vec![Span::styled(trimmed.to_string(), PATH)]),
+        };
+    }
+    let mut spans = vec![Span::styled(" ".repeat(indent_len), Style::new().dim())];
+    // `qualified: declaration` — the qualifier is an identifier path, never signature text.
+    let mut rest = trimmed;
+    if let Some((qual, after)) = trimmed.split_once(": ")
+        && qual.contains("::")
+        && qual
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '<' | '>' | '[' | ']'))
+    {
+        spans.push(Span::styled(qual.to_string(), NAME));
+        spans.push(Span::raw(": "));
+        rest = after;
+    }
+    let mut name_done = false;
+    let mut pos = 0;
+    // Text between words (spaces, punctuation) must survive into the spans.
+    let mut seg_start = 0;
+    while pos < rest.len() {
+        let ch = rest[pos..].chars().next().unwrap_or(' ');
+        if !ch.is_alphanumeric() && ch != '_' {
+            pos += ch.len_utf8();
+            continue;
+        }
+        if pos > seg_start {
+            spans.push(Span::raw(rest[seg_start..pos].to_string()));
+        }
+        let start = pos;
+        pos += ch.len_utf8();
+        while pos < rest.len() {
+            let c = rest[pos..].chars().next().unwrap_or(' ');
+            if c.is_alphanumeric() || c == '_' {
+                pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let word = &rest[start..pos];
+        if word.parse::<usize>().is_ok() {
+            // Numbers are not definition names.
+            spans.push(Span::raw(word.to_string()));
+        } else if !name_done && KEYWORDS.contains(&word) {
+            spans.push(Span::styled(word.to_string(), MAGENTA));
+        } else if !name_done {
+            spans.push(Span::styled(word.to_string(), NAME));
+            name_done = true;
+        } else {
+            spans.push(Span::raw(word.to_string()));
+        }
+        seg_start = pos;
+    }
+    if rest.len() > seg_start {
+        spans.push(Span::raw(rest[seg_start..].to_string()));
+    }
+    Line::from(spans)
+}
+
 pub(super) fn stats_lines(text: &str) -> Vec<Line<'static>> {
     text.lines().map(stats_line).collect()
 }
@@ -284,4 +415,32 @@ fn tools_line(list: &str) -> Line<'static> {
         }
     }
     Line::from(spans)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rendered spans must reconstruct the input exactly: highlighting colors words,
+    /// it never eats spaces or punctuation.
+    fn rendered(line: &str) -> String {
+        map_line(line)
+            .spans
+            .into_iter()
+            .map(|s| s.content.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn map_highlighting_preserves_every_character() {
+        for line in [
+            "src/config.rs (916 lines)",
+            "src/config.rs",
+            "  impl TryFrom<ThinkSpec> for ThinkConfig {",
+            "    App::insert: fn insert(&mut self, text: &str)",
+            "  pub async fn run(&self, args: Value) -> Result<String>",
+            "    fn f1(a: usize, b: usize) -> usize",
+        ] {
+            assert_eq!(rendered(line), line);
+        }
+    }
 }

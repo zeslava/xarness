@@ -38,12 +38,12 @@ impl Tool for Navigation {
             description: format!(
                 "{} using the configured language server. Pass a file path and either one exact definition name (scope-qualified when ambiguous), or line and column (one-based Unicode characters). Returns at most 50 sorted, deduplicated locations, with enclosing definitions and source lines when available. Unavailable LSP, unsupported capabilities and timeouts are explicit errors; there is no text-search fallback. External results include locations only.{}",
                 if self.references {
-                    "Find semantic references excluding the declaration"
+                    "Find references excluding the declaration"
                 } else {
-                    "Find the semantic definition of a symbol"
+                    "Resolve a symbol at a use site or import to its definition"
                 },
                 if self.references {
-                    " Prefer this tool for symbol-usage questions. Without truncation or an incompleteness warning, report the result directly; do not cross-check it with grep or source reads unless requested details are missing."
+                    " Check callers before changing signatures or refactoring. For usage-only questions, report complete results directly unless requested details are missing."
                 } else {
                     ""
                 },

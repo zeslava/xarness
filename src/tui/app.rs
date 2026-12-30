@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,6 +102,8 @@ pub enum Entry {
     /// Sidebar-only panes, rendered by `info` with the chat palette.
     Mcp(McpPane),
     Stats(String),
+    /// The repo map text, highlighted by `info::map_lines`.
+    Map(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -299,7 +302,7 @@ pub struct App {
     /// Selected key of `model.think.levels`.
     pub think: Option<String>,
     tools: Arc<ToolRegistry>,
-    /// Contents of AGENTS.md in the working directory, read once at startup.
+    /// Contents of AGENTS.md in the working directory, read at startup and after `/cd`.
     instructions: Option<Arc<str>>,
     skills: Arc<Skills>,
     agents: Arc<Subagents>,
@@ -307,11 +310,11 @@ pub struct App {
     skill_catalog: Option<Arc<str>>,
     /// Per server: available tool specs or connection error; `None` while connecting.
     mcp: Option<McpStatus>,
-    /// Built at startup, on `/map` and on compaction only, so the system prompt prefix stays
-    /// cacheable.
+    /// Stable within a session except for explicit refresh and compaction.
     repo_map: Option<Arc<str>>,
+    map_generation: u64,
     /// Maps are built in the background and arrive through the event loop.
-    map_tx: UnboundedSender<Option<repomap::RepoMap>>,
+    map_tx: UnboundedSender<(u64, Option<repomap::RepoMap>)>,
     /// Shown one at a time, each for `FLASH_TTL`; the front one is on screen since `flash_at`.
     flashes: VecDeque<Flash>,
     flash_at: Instant,
@@ -399,7 +402,7 @@ impl App {
         skills: Arc<Skills>,
         tx: UnboundedSender<(u64, AgentEvent)>,
         background_tx: UnboundedSender<BackgroundEvent>,
-        map_tx: UnboundedSender<Option<repomap::RepoMap>>,
+        map_tx: UnboundedSender<(u64, Option<repomap::RepoMap>)>,
         resume: bool,
     ) -> anyhow::Result<Self> {
         let (active, log) = match config.default_model() {
@@ -424,15 +427,7 @@ impl App {
             .map(Arc::from);
         crate::tools::clear_spills(tools.root());
         let session = Session::new(tools.root());
-        let mut agents = Subagents::discover(tools.root(), &config.agents, |spec| {
-            let (provider, model) = config.resolve_model(spec)?;
-            Ok(Target {
-                label: spec.to_string(),
-                provider: build_provider(&config.providers[&provider]),
-                model,
-            })
-        });
-        agents.parallel = config.agents_parallel;
+        let agents = Self::discover_agents(&config, tools.root());
         let paths = super::paths::Paths::new(tools.root().to_path_buf());
         let mut app = Self {
             location: super::location::Location::new(tools.root()),
@@ -446,6 +441,7 @@ impl App {
             skills,
             agents: Arc::new(agents),
             repo_map: None,
+            map_generation: 0,
             map_tx,
             flashes: VecDeque::new(),
             flash_at: Instant::now(),
@@ -499,7 +495,6 @@ impl App {
             quit_armed: false,
             quit: false,
         };
-        app.build_map();
         let root = app.tools.root().to_path_buf();
         if let Err(e) = app.writer.clean(&root, app.config.session_max_age_days) {
             app.log
@@ -509,7 +504,22 @@ impl App {
         if resume {
             app.resume_index(0);
         }
+        if !app.session_loading {
+            app.build_map();
+        }
         Ok(app)
+    }
+    fn discover_agents(config: &Config, root: &Path) -> Subagents {
+        let mut agents = Subagents::discover(root, &config.agents, |spec| {
+            let (provider, model) = config.resolve_model(spec)?;
+            Ok(Target {
+                label: spec.to_string(),
+                provider: build_provider(&config.providers[&provider]),
+                model,
+            })
+        });
+        agents.parallel = config.agents_parallel;
+        agents
     }
 
     fn resume_index(&mut self, index: usize) {
@@ -606,10 +616,16 @@ impl App {
                 self.context_blocked = false;
                 self.usage = None;
                 self.scroll = 0;
+                self.reset_map();
             }
-            Err(e) => self
-                .log
-                .push(Entry::Error(format!("can't load session: {e}"))),
+            Err(e) => {
+                // Startup with --resume defers the initial build until loading finishes.
+                if self.map_generation == 0 {
+                    self.build_map();
+                }
+                self.log
+                    .push(Entry::Error(format!("can't load session: {e}")));
+            }
         }
     }
 
@@ -684,7 +700,7 @@ impl App {
             if self.sidebar.area.contains(point) {
                 let text = matches!(
                     self.sidebar.screen,
-                    Screen::Mcp | Screen::AgentOutput(_) | Screen::Stats
+                    Screen::Mcp | Screen::AgentOutput(_) | Screen::Stats | Screen::Map
                 );
                 match m.kind {
                     MouseEventKind::ScrollUp => self.sidebar.scroll(-(WHEEL_LINES as isize)),
@@ -800,6 +816,7 @@ impl App {
         let offset = match self.sidebar.screen {
             Screen::Mcp => self.sidebar.mcp_view.top,
             Screen::Stats => self.sidebar.stats_view.top,
+            Screen::Map => self.sidebar.map_view.top,
             Screen::AgentOutput(id) => self.sidebar.get(id).map_or(0, |r| r.viewport.top),
             _ => 0,
         };
@@ -1174,7 +1191,7 @@ impl App {
                     })
                     .collect()
             }
-            "map" => vec![("show".into(), "print the current map".into())],
+            "map" => vec![("show".into(), "show the map in the sidebar".into())],
             "agents" => vec![("list".into(), "defined and running subagents".into())],
             "resume" => self
                 .sessions
@@ -1590,10 +1607,6 @@ impl App {
         )));
         self.compacting = true;
         self.phase = (Phase::Waiting, Instant::now());
-        // Compaction rewrites the history, so the next request misses the KV cache anyway: a fresh
-        // map costs nothing extra then. Started now, it is ready before the next turn; the
-        // compaction request itself already took the old one.
-        self.build_map();
     }
 
     /// Context fill after the last response, if it crossed `auto_compact`.
@@ -1725,6 +1738,61 @@ impl App {
         self.restore_editor();
     }
 
+    /// The directory `/cd <arg>` switches to: one pair of surrounding quotes is stripped and
+    /// the target must be an existing directory. Resolution is lexical, like every path in
+    /// the tools (`crate::tools::resolve_path`): a leading `~` is the home directory, relative
+    /// paths start at the current working directory and `.`/`..` components are removed.
+    fn cd_target(&self, arg: &str) -> Result<PathBuf, String> {
+        let arg = arg.trim();
+        let arg = match arg.len() {
+            n if n >= 2 && arg.starts_with('"') && arg.ends_with('"') => &arg[1..n - 1],
+            _ => arg,
+        };
+        if arg.is_empty() {
+            return Err("usage: /cd <dir>".into());
+        }
+        let target =
+            crate::tools::resolve_path(self.tools.root(), arg).map_err(|e| e.to_string())?;
+        match std::fs::metadata(&target) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(format!("`{}` is not a directory", target.display())),
+            Err(e) => return Err(format!("can't change directory: {e}")),
+        }
+        Ok(target)
+    }
+
+    /// Switch the working directory. Like `/clear` — the history is left behind and a fresh
+    /// session starts — and the new root's AGENTS.md, subagents, spills, repo map and session
+    /// list replace the old ones. Runs already started keep their directories.
+    fn reroot(&mut self, target: PathBuf) {
+        self.session_request += 1;
+        self.record_diagnostic(serde_json::json!({
+            "event": "directory_changed",
+            "from": self.tools.root(),
+            "to": target,
+        }));
+        self.stop_background();
+        self.tools = Arc::new(self.tools.rooted(target.clone()));
+        self.instructions = std::fs::read_to_string(target.join("AGENTS.md"))
+            .ok()
+            .map(Arc::from);
+        self.paths = super::paths::Paths::new(target.clone());
+        self.location = super::location::Location::new(&target);
+        self.agents = Arc::new(Self::discover_agents(&self.config, &target));
+        crate::tools::clear_spills(&target);
+        self.history.clear();
+        self.shown.clear();
+        self.session = Some(Session::new(&target));
+        self.metrics.clear();
+        self.token_scale = 1.0;
+        self.context_blocked = false;
+        self.usage = None;
+        self.sidebar.reset();
+        self.log.clear();
+        self.reset_map();
+        self.refresh_sessions(false);
+    }
+
     fn command(&mut self, cmd: Command) {
         match cmd {
             Command::Model(None) => {
@@ -1794,11 +1862,9 @@ impl App {
             }
             Command::Map => self.build_map(),
             Command::MapShow => {
-                let msg = match &self.repo_map {
-                    Some(m) => m.to_string(),
-                    None => "repo map: none".into(),
-                };
-                self.log.push(Entry::Info(msg));
+                self.sidebar.update_map(self.repo_map_text());
+                self.sidebar.open_map();
+                self.selection = None;
             }
             Command::Mcp => {
                 let pane = McpPane {
@@ -1839,6 +1905,31 @@ impl App {
                 self.usage = None;
                 self.sidebar.reset();
                 self.log.clear();
+                self.reset_map();
+            }
+            Command::Cd(None) => {
+                self.log.push(Entry::Info(format!(
+                    "working directory: {}",
+                    self.tools.root().display()
+                )));
+            }
+            Command::Cd(Some(arg)) => {
+                if self.is_running() {
+                    self.log.push(Entry::Error(
+                        "a run is active; wait for it or interrupt (Esc)".into(),
+                    ));
+                    return;
+                }
+                match self.cd_target(&arg) {
+                    Ok(target) => {
+                        self.reroot(target);
+                        self.log.push(Entry::Info(format!(
+                            "working directory: {}",
+                            self.tools.root().display()
+                        )));
+                    }
+                    Err(e) => self.log.push(Entry::Error(e)),
+                }
             }
             Command::Resume(None) => {
                 self.refresh_sessions(true);
@@ -1974,6 +2065,7 @@ impl App {
                 self.persist(false);
             }
             AgentEvent::Compacted(messages) => {
+                self.reset_map();
                 self.history = messages;
                 self.shown.clear();
                 self.persist(true);
@@ -2124,21 +2216,41 @@ impl App {
         }
     }
 
-    fn build_map(&self) {
+    fn reset_map(&mut self) {
+        self.repo_map = None;
+        self.build_map();
+    }
+
+    fn build_map(&mut self) {
+        self.map_generation += 1;
+        let generation = self.map_generation;
         let root = self.tools.root().to_path_buf();
         let tx = self.map_tx.clone();
         tokio::task::spawn_blocking(move || {
-            let _ = tx.send(repomap::build(&root));
+            let _ = tx.send((generation, repomap::build(&root)));
         });
     }
 
-    pub fn on_repo_map(&mut self, map: Option<repomap::RepoMap>) {
+    pub fn on_repo_map(&mut self, generation: u64, map: Option<repomap::RepoMap>) {
+        if generation != self.map_generation {
+            return;
+        }
         let msg = match &map {
             Some(m) => format!("map: {} files", m.files),
             None => "map: no files".into(),
         };
         self.repo_map = map.map(|m| Arc::from(m.text));
+        if self.sidebar.screen == Screen::Map {
+            self.sidebar.update_map(self.repo_map_text());
+        }
         self.notify(FlashKind::Info, msg);
+    }
+
+    fn repo_map_text(&self) -> String {
+        match &self.repo_map {
+            Some(m) => m.to_string(),
+            None => "repo map: none".into(),
+        }
     }
 
     pub fn notify(&mut self, kind: FlashKind, text: impl Into<String>) {
@@ -2888,6 +3000,34 @@ mod path_tests {
         app.writer.shutdown().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[tokio::test]
+    async fn sidebar_map_drag_selection_yields_the_text() {
+        let (mut app, root) = test_app("map-drag");
+        app.repo_map =
+            Some("src/lib.rs (3 lines)\n  fn alpha() {}\n  fn beta(x: usize) -> usize\n".into());
+        app.command(Command::MapShow);
+        present(&mut app, 120, 35);
+        let area = app.sidebar.area;
+        assert!(!area.is_empty());
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: area.x + 2,
+            row: area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left)));
+        assert!(app.sidebar.selection.is_some());
+        app.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left)));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left)));
+        assert!(app.copy);
+        let text = app
+            .sidebar
+            .selection_text(app.sidebar.selection.unwrap())
+            .unwrap();
+        assert!(!text.is_empty());
+        app.writer.shutdown().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     async fn flush_session(app: &mut App) {
         app.writer.flush().await.unwrap();
@@ -3157,10 +3297,14 @@ mod path_tests {
         assert!(raw.contains("reasoning_pruned"));
         let (_, history, _) = Session::open(path.clone()).unwrap();
         assert!(matches!(&history[..], [Message::User(t)] if t == "approved task"));
+        let generation = app.map_generation;
+        app.repo_map = Some("before compaction".into());
         app.on_agent_event(
             app.run_id,
             AgentEvent::Compacted(vec![Message::User("summary".into())]),
         );
+        assert!(app.repo_map.is_none());
+        assert!(app.map_generation > generation);
         assert!(!app.context_blocked);
         flush_session(&mut app).await;
         let (_, history, _) = Session::open(path.clone()).unwrap();
@@ -3474,5 +3618,60 @@ mod path_tests {
         assert_eq!(app.think.as_deref(), Some("high"));
         assert!(app.think_patch().is_some());
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn session_changes_refresh_map_and_ignore_late_builds() {
+        let (mut app, root) = test_app("map-refresh");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.map_tx = tx;
+        app.repo_map = Some("old".into());
+        std::fs::write(root.join("lib.rs"), "fn fresh() {}").unwrap();
+        app.command(Command::Clear);
+        assert!(app.repo_map.is_none());
+        let (generation, map) = rx.recv().await.unwrap();
+        app.on_repo_map(generation, map);
+        assert!(app.repo_map.as_deref().unwrap().contains("fresh"));
+
+        app.loaded_session(Err(std::io::Error::other("failed resume")));
+        assert_eq!(app.map_generation, generation);
+        assert!(app.repo_map.is_some());
+        std::fs::write(root.join("lib.rs"), "fn updated() {}").unwrap();
+        app.loaded_session(Ok((Session::new(&root), Vec::new(), Shown::default())));
+        assert!(app.repo_map.is_none());
+        let (next, map) = rx.recv().await.unwrap();
+        app.on_repo_map(next, map);
+        app.on_repo_map(generation, None);
+        assert!(app.repo_map.as_deref().unwrap().contains("updated"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cd_switches_the_working_directory_and_resets_like_clear() {
+        let (mut app, root) = test_app("cd");
+        let target = root.join("other project");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("AGENTS.md"), "new instructions").unwrap();
+        app.history.push(Message::User("old turn".into()));
+        app.repo_map = Some("old project".into());
+        let previous = app.map_generation;
+        // A relative path resolves from the current root; one pair of quotes is stripped.
+        app.command(Command::Cd(Some("\"other project\"".into())));
+        assert_eq!(app.tools.root(), target.as_path());
+        assert!(app.repo_map.is_none());
+        assert!(app.map_generation > previous);
+        assert_eq!(app.instructions.as_deref(), Some("new instructions"));
+        assert!(app.history.is_empty());
+        assert!(app.session.as_ref().unwrap().path().starts_with(&target));
+        assert!(matches!(
+            app.log.last(),
+            Some(Entry::Info(msg)) if msg.contains("working directory")
+        ));
+        // A missing directory is an error and leaves the root and history alone.
+        app.history.push(Message::User("kept turn".into()));
+        app.command(Command::Cd(Some("nowhere".into())));
+        assert_eq!(app.tools.root(), target.as_path());
+        assert!(!app.history.is_empty());
+        assert!(matches!(app.log.last(), Some(Entry::Error(_))));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

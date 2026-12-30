@@ -49,6 +49,8 @@ impl EntryText {
                 pane: pane.clone(),
                 layout: RefCell::new(None),
             },
+            // The highlighting depends only on the text, not on the width.
+            Entry::Map(text) => Self::Static(info::map_lines(text).into()),
             _ => Self::Static(ui::log_text(std::slice::from_ref(entry), u16::MAX)),
         }
     }

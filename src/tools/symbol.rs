@@ -94,7 +94,7 @@ impl Tool for ReadSymbol {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_symbol".into(),
-            description: "Read one or more definitions by name, including docs and line numbers."
+            description: "Read code by name, including docs and line numbers. Use first for known definitions. Omit path to search the project. Batch related names or Markdown headings."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -155,8 +155,13 @@ pub(super) fn file_outline(path: &str, text: &str) -> Option<String> {
         .or_else(|| defs.first())?;
     let path = json!(path);
     let name = json!(example.qualified_name);
+    let lines = if config.language == tree_sitter_md::LANGUAGE.into() {
+        format!(" For text use read(path={path}, offset=1) with optional limit.")
+    } else {
+        String::new()
+    };
     Some(format!(
-        "[outline of {path}, {} lines] For a definition use e.g. read_symbol(path={path}, symbol={name}). For lines use read(path={path}, offset=1) with optional limit.\n{}",
+        "[outline of {path}, {} lines] Read relevant definitions by name, e.g. read_symbol(path={path}, symbol={name}).{lines}\n{}",
         text.lines().count(),
         outline(&defs)
     ))
@@ -463,6 +468,13 @@ fn is_preamble(line: &str, hash_comments: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_outline_keeps_the_text_read_hint() {
+        let result = file_outline("guide.md", "# Setup\nInstructions").unwrap();
+        assert!(result.contains(r#"read_symbol(path="guide.md", symbol="Setup")"#));
+        assert!(result.contains(r#"read(path="guide.md", offset=1)"#));
+    }
 
     const SRC: &str = "struct A;\n\nimpl A {\n    /// Makes one.\n    pub fn new() -> Self {\n        A\n    }\n}\n\nimpl B {\n    fn new() {}\n}\n";
 
